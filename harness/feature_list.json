@@ -138,7 +138,7 @@
       "id": "F23",
       "subsystem": "mq-cli",
       "title": "maxquant-rs CLI orchestrator (run, dryrun, inspect-db, compare-sites) writing official combined/txt/*.txt and #runningTimes.txt",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F24",
