@@ -66,19 +66,19 @@
       "id": "F11",
       "subsystem": "mq-ms1",
       "title": "MS2 SpectrumDeIsotoping with exact float32 sulfur-shift truncation, higher-charge MH+ shifting, and TopX/100Da peaklist preparation",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F12",
       "subsystem": "mq-ms1",
       "title": "Intra-file rayon parallel 3D MS1 feature detection, monoisotopic precursor refinement, and Second-Peptide co-isolated precursor detection",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F13",
       "subsystem": "mq-ms1",
       "title": "2D nonlinear (m/z, RT) systematic precursor mass recalibration between First Search and Main Search",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F14",

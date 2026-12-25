@@ -1,1 +1,22 @@
-//! mq-ms1 crate.
+#![forbid(unsafe_code)]
+
+//! Intra-file `rayon` parallel 3D MS1 feature detection, MS2 `SpectrumDeIsotoping`
+//! (`float32` sulfur-shift parity + `TopX / 100 Da` peaklists), and 2D nonlinear
+//! `(m/z, RT)` precursor mass recalibration for `MaxQuant-RS`.
+
+pub mod deisotope;
+pub mod error;
+pub mod features3d;
+pub mod recal;
+
+pub use deisotope::{
+    collect_fitting_masses, deisotope_ms2_to_peaklist, find_first_fitting_mass,
+    prepare_ms2_spectra_parallel, prepared_ms2_from_apl, sulphur_shift_tolerance,
+    try_deisotope_ms2_to_peaklist, PreparedMs2Spectrum,
+};
+pub use error::Ms1Error;
+pub use features3d::{
+    detect_ms1_features_3d, try_detect_ms1_features_3d, Ms1Feature, Ms1FeatureMap,
+    PrecursorCandidate,
+};
+pub use recal::{CalPoint, MassRecalibrator};
