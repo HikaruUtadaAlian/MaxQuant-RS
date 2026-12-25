@@ -6,37 +6,37 @@
       "id": "F01",
       "subsystem": "mq-core",
       "title": "0-ULP IEEE-754 physical constants, 22 amino-acid residue masses, ion mass offsets, and type-driven domain newtypes",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F02",
       "subsystem": "mq-core",
       "title": "MaxQuant modifications.xml empirical composition parser (including heavy isotopes Cx, Nx, Hx, Ox, neutral losses, site/position specificity)",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F03",
       "subsystem": "mq-core",
       "title": "Full mqpar.xml parser (FASTA rules, raw files, parameterGroups, fixed/variable mods, TMT IsobaricLabelInfo, SILAC labels, FTMS/ITMS/TOF tolerances, FDR cutoffs)",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F04",
       "subsystem": "mq-core",
       "title": "Flat contiguous ProteinArena FASTA loader with built-in contaminants and exact DecoyStrategyRevert('KR') protein reversal",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F05",
       "subsystem": "mq-core",
       "title": "Zero-clone PeptideSpan multi-enzyme digestor (Trypsin/P, Trypsin, Lys-C, Glu-C, Asp-N, Chymotrypsin+, unspecific, N-term Met clip)",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F06",
       "subsystem": "mq-core",
       "title": "Parallel combinatorial variable-PTM + TMT/iTRAQ base-label displacement mass expansion and sorted DatabaseIndex",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F07",
