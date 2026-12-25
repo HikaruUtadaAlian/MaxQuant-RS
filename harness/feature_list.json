@@ -126,13 +126,13 @@
       "id": "F21",
       "subsystem": "mq-quant",
       "title": "TMT/iTRAQ MS2/MS3 reporter-ion extraction with isotopic-impurity linear matrix solver and Label-Free 3D + MBR + MaxLFQ quantification",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F22",
       "subsystem": "mq-pasef-dia",
       "title": "Extended modes: 4D-PASEF 1/K0 mobility matching, SILAC multiplicity pair quantification, and library-based MaxDIA scoring",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F23",

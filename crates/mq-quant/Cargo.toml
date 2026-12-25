@@ -11,6 +11,7 @@ workspace = true
 mq-core = { path = "../mq-core" }
 mq-io = { path = "../mq-io" }
 mq-ms1 = { path = "../mq-ms1" }
+mq-andromeda = { path = "../mq-andromeda" }
 mq-fdr = { path = "../mq-fdr" }
 rayon.workspace = true
 rustc-hash.workspace = true
