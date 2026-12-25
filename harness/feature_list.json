@@ -1,0 +1,150 @@
+{
+  "project": "MaxQuant-RS",
+  "description": "100% Pure-Rust Multi-Core Quantitative Proteomics & PTM Site Discovery Engine (Calibrated Against Official Stock MaxQuant v2.7.5.0)",
+  "features": [
+    {
+      "id": "F01",
+      "subsystem": "mq-core",
+      "title": "0-ULP IEEE-754 physical constants, 22 amino-acid residue masses, ion mass offsets, and type-driven domain newtypes",
+      "passes": false
+    },
+    {
+      "id": "F02",
+      "subsystem": "mq-core",
+      "title": "MaxQuant modifications.xml empirical composition parser (including heavy isotopes Cx, Nx, Hx, Ox, neutral losses, site/position specificity)",
+      "passes": false
+    },
+    {
+      "id": "F03",
+      "subsystem": "mq-core",
+      "title": "Full mqpar.xml parser (FASTA rules, raw files, parameterGroups, fixed/variable mods, TMT IsobaricLabelInfo, SILAC labels, FTMS/ITMS/TOF tolerances, FDR cutoffs)",
+      "passes": false
+    },
+    {
+      "id": "F04",
+      "subsystem": "mq-core",
+      "title": "Flat contiguous ProteinArena FASTA loader with built-in contaminants and exact DecoyStrategyRevert('KR') protein reversal",
+      "passes": false
+    },
+    {
+      "id": "F05",
+      "subsystem": "mq-core",
+      "title": "Zero-clone PeptideSpan multi-enzyme digestor (Trypsin/P, Trypsin, Lys-C, Glu-C, Asp-N, Chymotrypsin+, unspecific, N-term Met clip)",
+      "passes": false
+    },
+    {
+      "id": "F06",
+      "subsystem": "mq-core",
+      "title": "Parallel combinatorial variable-PTM + TMT/iTRAQ base-label displacement mass expansion and sorted DatabaseIndex",
+      "passes": false
+    },
+    {
+      "id": "F07",
+      "subsystem": "mq-io",
+      "title": "Pure-Rust streaming MzMlReader (32/64-bit IEEE-754, zlib + uncompressed, profile 3-point parabolic centroiding)",
+      "passes": false
+    },
+    {
+      "id": "F08",
+      "subsystem": "mq-io",
+      "title": "Pure-Rust AplReader and AplWriter (UTF-8 BOM, charge suffix parity with MaxQuant AplParser)",
+      "passes": false
+    },
+    {
+      "id": "F09",
+      "subsystem": "mq-io",
+      "title": "Pure-Rust BrukerTdfReader (.d/analysis.tdf SQLite + zstd frame decompression + TOF-to-m/z & 1/K0 mobility calibration)",
+      "passes": false
+    },
+    {
+      "id": "F10",
+      "subsystem": "mq-io",
+      "title": "Zero-disk-landing ThermoRawStreamReader streaming stdout mzML from ThermoRawFileParser",
+      "passes": false
+    },
+    {
+      "id": "F11",
+      "subsystem": "mq-ms1",
+      "title": "MS2 SpectrumDeIsotoping with exact float32 sulfur-shift truncation, higher-charge MH+ shifting, and TopX/100Da peaklist preparation",
+      "passes": false
+    },
+    {
+      "id": "F12",
+      "subsystem": "mq-ms1",
+      "title": "Intra-file rayon parallel 3D MS1 feature detection, monoisotopic precursor refinement, and Second-Peptide co-isolated precursor detection",
+      "passes": false
+    },
+    {
+      "id": "F13",
+      "subsystem": "mq-ms1",
+      "title": "2D nonlinear (m/z, RT) systematic precursor mass recalibration between First Search and Main Search",
+      "passes": false
+    },
+    {
+      "id": "F14",
+      "subsystem": "mq-andromeda",
+      "title": "0-ULP Lanczos Gammln, lazy binomial score cache, banker's rounding at 1200.0 Da, and ScoreQSearchEngineM kernel",
+      "passes": false
+    },
+    {
+      "id": "F15",
+      "subsystem": "mq-andromeda",
+      "title": "Theoretical fragment-ion generator (b/y/a/c/z, H2O/NH3 & modification-dependent neutral losses, TMT fragment mass shifts, 1+/2+ charges)",
+      "passes": false
+    },
+    {
+      "id": "F16",
+      "subsystem": "mq-andromeda",
+      "title": "Precursor-slabbed LosslessFragmentIndex verified 0-ULP identical to BruteForce search across First, Main, and Second Peptide passes",
+      "passes": false
+    },
+    {
+      "id": "F17",
+      "subsystem": "mq-andromeda",
+      "title": "ScoreQSafeFast PTM site-localization permutation engine producing Localization prob, Score diff, Probabilities string, and 31-mer Sequence window",
+      "passes": false
+    },
+    {
+      "id": "F18",
+      "subsystem": "mq-fdr",
+      "title": "PAVA isotonic multi-feature Posterior Error Probability (PEP) and 1% target-decoy PSM & Peptide FDR engine",
+      "passes": false
+    },
+    {
+      "id": "F19",
+      "subsystem": "mq-fdr",
+      "title": "Greedy Occam's-razor ProteinGroup parsimony assembly and 1% Protein FDR filter",
+      "passes": false
+    },
+    {
+      "id": "F20",
+      "subsystem": "mq-fdr",
+      "title": "Canonical <Modification>Sites.txt site clustering, paralog coordinate propagation, Class I site tagging, and 1% Site FDR filter",
+      "passes": false
+    },
+    {
+      "id": "F21",
+      "subsystem": "mq-quant",
+      "title": "TMT/iTRAQ MS2/MS3 reporter-ion extraction with isotopic-impurity linear matrix solver and Label-Free 3D + MBR + MaxLFQ quantification",
+      "passes": false
+    },
+    {
+      "id": "F22",
+      "subsystem": "mq-pasef-dia",
+      "title": "Extended modes: 4D-PASEF 1/K0 mobility matching, SILAC multiplicity pair quantification, and library-based MaxDIA scoring",
+      "passes": false
+    },
+    {
+      "id": "F23",
+      "subsystem": "mq-cli",
+      "title": "maxquant-rs CLI orchestrator (run, dryrun, inspect-db, compare-sites) writing official combined/txt/*.txt and #runningTimes.txt",
+      "passes": false
+    },
+    {
+      "id": "F24",
+      "subsystem": "differential-oracle",
+      "title": "Real-dataset multi-PTM (Label-Free & TMT6plex) end-to-end differential calibration against Official Stock MaxQuant v2.7.5.0 on fulab + open-source GitHub release",
+      "passes": false
+    }
+  ]
+}

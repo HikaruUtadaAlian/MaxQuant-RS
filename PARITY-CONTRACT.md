@@ -1,0 +1,57 @@
+# MaxQuant-RS Parity Contract (`port-to-rust` & `rir-characterize`)
+
+## 1. End State & Seam
+- **End State:** **A — Standalone Pure-Rust CLI Replacement (`maxquant-rs`)**.
+- **External Seam:** Command-line invocation consuming official `mqpar.xml` + `modifications.xml` + FASTA + raw mass-spectrometry files (`.mzML`, Bruker `.d`, or Thermo `.raw` via streaming `ThermoRawFileParser` stdout pipe) and writing `combined/txt/*.txt` (`<Modification>Sites.txt`, `msms.txt`, `peptides.txt`, `modificationSpecificPeptides.txt`, `proteinGroups.txt`, `evidence.txt`, `summary.txt`, `parameters.txt`) plus `combined/proc/#runningTimes.txt`.
+- **Reference Oracle:** Unmodified official **Stock MaxQuant v2.7.5.0** running on Linux `x86_64` (`fulab`).
+
+## 2. Exact Mathematical & Chemical Invariants (Characterized from Stock `MqUtil.dll` & `MsLib.dll`)
+
+### 2.1 IEEE-754 64-Bit Physical & Atomic Constants (`0 ULP` Exact)
+- `MASS_PROTON` = `f64::from_bits(0x3FF0_1DCD_EDA1_3D2E)` (`1.0072764666`)
+- `MASS_ELECTRON` = `f64::from_bits(0x3F41_F9D2_6297_5F1C)` (`0.00054857990943`)
+- `MASS_WATER` = `f64::from_bits(0x4032_02B4_5E06_26A8)` (`18.0105646863`)
+- `MASS_AMMONIA` = `f64::from_bits(0x4031_06CB_EC02_AE41)` (`17.0265491015`)
+- `MASS_H` = `f64::from_bits(0x3FF0_200D_240F_5ABA)` (`1.0078250321`)
+- `MASS_D` (`Hx`) = `f64::from_bits(0x4000_1CE1_649A_9A87)` (`2.014101778`)
+- `MASS_C` = `f64::from_bits(0x4028_0000_0000_0000)` (`12.0`)
+- `C13_C12_DIFF` = `f64::from_bits(0x3FF0_0DBD_CD6A_2670)` (`1.0033548378`, so `Cx` = `13.0033548378`)
+- `MASS_N` = `f64::from_bits(0x402C_0192_EA7F_9A7D)` (`14.0030740052`)
+- `MASS_O` = `f64::from_bits(0x402F_FD65_7308_76A1)` (`15.9949146221`)
+- `MASS_P` = `f64::from_bits(0x403E_F948_6F2F_8DB7)` (`30.97376151`)
+- `MASS_S` = `f64::from_bits(0x403F_F8D9_9FEE_F33D)` (`31.97207069`)
+- `SULPHUR_SHIFT` = `f64::from_bits(0x3F86_59D5_F3E2_C800)` (`0.010913535600000301`)
+- `ISOTOPE_DIFF` = `f64::from_bits(0x3FF0_0BD6_4545_F000)` (`1.002889891241466`)
+- `A_ION_OFFSET` = `f64::from_bits(0xC03D_00B3_8BC5_30FC)` (`-29.0027396542`)
+- `B_ION_OFFSET` = `f64::from_bits(0xBFF0_200D_240F_5ABA)` (`-1.0078250321`)
+- `C_ION_OFFSET` = `f64::from_bits(0x4030_04CB_19C1_B896)` (`16.0187240694`)
+- `X_ION_OFFSET` = `f64::from_bits(0x403A_FCB1_E743_45A4)` (`26.987089589999997`)
+- `Y_ION_OFFSET` = `f64::from_bits(0x3FF0_200D_240F_5ABA)` (`1.0078250321`)
+- `Z_ION_OFFSET` = `f64::from_bits(0xC030_04CB_19C1_B896)` (`-16.0187240694`)
+- `Z_DOT_ION_OFFSET` = `f64::from_bits(0xC02E_0594_8F01_85D4)` (`-15.0108990373`)
+- All 22 amino-acid residue monoisotopic masses (`A..O`) use the exact 64-bit IEEE-754 bit patterns characterized from `MqUtil.Mol.AminoAcids`.
+
+### 2.2 Target-Decoy `DecoyStrategyRevert("KR")` Rule
+Characterized directly against `MqUtil.Ms.Decoy.DecoyStrategyRevert("KR").ProcessProtein(seq, false)`:
+1. Reverse the full protein sequence `seq` into byte buffer `rev`.
+2. Iterate `i` from `1` to `rev.len() - 1` (left-to-right): if `rev[i]` is in `special_aas` (default `{'K', 'R'}`), swap `rev[i]` with `rev[i - 1]` (and advance so a swapped residue is not cascaded backward). Verified: `"MABCDKPEFGHRXYZ" -> "ZYRXHGFEKPDCBAM"`.
+3. Decoy protein accession carries prefix `"REV__"`.
+
+### 2.3 Isobaric Label (`TMT` / `iTRAQ`) + Variable PTM Interaction Rule
+- When `lcmsRunType` is `Reporter ion MS2` or `Reporter ion MS3` with `IsobaricLabelInfo` (`TMT6plex`, `TMT10plex`, `TMT11plex`, `TMTpro` 16/18plex, `iTRAQ4plex`, `iTRAQ8plex`):
+  - Unique monoisotopic label delta mass on Lysine (`internalLabel`, e.g. `TMT6plex-Lys126` = `+229.162932 Da`) applies to **every unmodified `K`** in the peptide, and is **replaced (not stacked)** when a variable Lysine PTM (`Acetyl (K)`, `2-OHib (K)`, `Lactyl (K)`, `Crotonyl (K)`, `Succinyl (K)`, etc.) occupies that `K`.
+  - Terminal label delta mass (`terminalLabel`, e.g. `TMT6plex-Nter126` = `+229.162932 Da`) applies to the peptide N-terminus **unless** occupied by an N-terminal modification (e.g. `Acetyl (Protein N-term)`).
+
+### 2.4 Andromeda Scoring, Lossless Fragment Index & PTM Site Localization
+- **Andromeda Binomial Score (`ScoreQSearchEngineM`):** Exact Lanczos `Gammln`, `-10 * log10(sum_{j=k}^n C(n,j) p^j (1-p)^(n-j))`, midpoint banker's rounding (`f64::round_ties_even()` at `1200.0 Da`), and optimal intensity threshold `q in 1..=TopX` per `100 Da` interval (`0 ULP` parity with Stock `MsLib`).
+- **Lossless Fragment Inverted Index Invariant:** For every spectrum and precursor mass window, `LosslessFragmentIndex` MUST return the **exact same top-1 score, top-2 delta score, and winning modified peptide** as `BruteForce` scan over all candidate modified peptides (`k >= 1` peak match guarantee; `k = 0` peptides have score `0.0`).
+- **PTM Site Localization (`ScoreQSafeFast`):** Evaluates all positional permutations of variable modifications across candidate residues in the winning peptide sequence; localization weight `w_i = 10^(Score_i / 10.0)` normalized over all permutations yields `Localization prob` in `[0.0, 1.0]` and `31-mer Sequence window` (`±15` residues around modified site, `_`-padded at protein termini).
+
+## 3. Acceptable vs Unacceptable Differences
+- **Unacceptable:**
+  - Crash/panic on valid `mqpar.xml`, FASTA, `.mzML`, `.d`, or `.raw` input.
+  - Missing or malformed official columns in `<Modification>Sites.txt` or `msms.txt` (`Proteins`, `Positions within proteins`, `Leading proteins`, `Protein`, `Amino acid`, `Sequence window`, `Modification window`, `Peptide window coverage`, `Localization prob`, `Score diff`, `PEP`, `Score`, `Delta score`, `Reverse`, `Potential contaminant`, `Positions`, `Number of ...`, `Intensity` / `Reporter intensity ...`).
+  - Divergence `> 0 ULP` in unit-level `AndromedaScore` / `ScoreQSafeFast` / `Deisotoping` kernels, or divergence between `LosslessFragmentIndex` and `BruteForce` search modes.
+- **Acceptable (Expected Cross-Engine Implementation Details):**
+  - Wall-clock runtime logs, memory footprint, and thread scheduling order (ties broken deterministically by `(score_bits.cmp, peptide_id, mod_state_hash)`).
+  - Minor borderline `1%` FDR boundary variations (`<= 5%–10%` site-count difference, `>= 90%` Class I site overlap, and `r >= 0.93` score correlation) when comparing raw-file-to-Sites.txt end-to-end against Stock MaxQuant's undocumented proprietary 3D spline / XGBoost PEP heuristics, while achieving `>= 98%` site overlap when consuming identical `.apl` peaklists.

@@ -1,0 +1,16 @@
+[package]
+name = "mq-pasef-dia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mq-core = { path = "../mq-core" }
+mq-io = { path = "../mq-io" }
+mq-ms1 = { path = "../mq-ms1" }
+mq-andromeda = { path = "../mq-andromeda" }
+rayon.workspace = true
+thiserror.workspace = true

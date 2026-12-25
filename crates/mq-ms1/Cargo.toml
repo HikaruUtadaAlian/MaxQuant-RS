@@ -1,0 +1,14 @@
+[package]
+name = "mq-ms1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mq-core = { path = "../mq-core" }
+mq-io = { path = "../mq-io" }
+rayon.workspace = true
+thiserror.workspace = true

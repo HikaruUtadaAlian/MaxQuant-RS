@@ -1,0 +1,18 @@
+[package]
+name = "mq-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mq-core = { path = "../mq-core" }
+base64.workspace = true
+flate2.workspace = true
+quick-xml.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+ruzstd.workspace = true
+thiserror.workspace = true
