@@ -108,19 +108,19 @@
       "id": "F18",
       "subsystem": "mq-fdr",
       "title": "PAVA isotonic multi-feature Posterior Error Probability (PEP) and 1% target-decoy PSM & Peptide FDR engine",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F19",
       "subsystem": "mq-fdr",
       "title": "Greedy Occam's-razor ProteinGroup parsimony assembly and 1% Protein FDR filter",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F20",
       "subsystem": "mq-fdr",
       "title": "Canonical <Modification>Sites.txt site clustering, paralog coordinate propagation, Class I site tagging, and 1% Site FDR filter",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F21",
