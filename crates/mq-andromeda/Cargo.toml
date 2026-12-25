@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 mq-core = { path = "../mq-core" }
+mq-io = { path = "../mq-io" }
 mq-ms1 = { path = "../mq-ms1" }
 rayon.workspace = true
 rustc-hash.workspace = true

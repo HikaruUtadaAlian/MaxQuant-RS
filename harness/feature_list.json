@@ -84,25 +84,25 @@
       "id": "F14",
       "subsystem": "mq-andromeda",
       "title": "0-ULP Lanczos Gammln, lazy binomial score cache, banker's rounding at 1200.0 Da, and ScoreQSearchEngineM kernel",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F15",
       "subsystem": "mq-andromeda",
       "title": "Theoretical fragment-ion generator (b/y/a/c/z, H2O/NH3 & modification-dependent neutral losses, TMT fragment mass shifts, 1+/2+ charges)",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F16",
       "subsystem": "mq-andromeda",
       "title": "Precursor-slabbed LosslessFragmentIndex verified 0-ULP identical to BruteForce search across First, Main, and Second Peptide passes",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F17",
       "subsystem": "mq-andromeda",
       "title": "ScoreQSafeFast PTM site-localization permutation engine producing Localization prob, Score diff, Probabilities string, and 31-mer Sequence window",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F18",
