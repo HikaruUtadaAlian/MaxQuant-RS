@@ -42,25 +42,25 @@
       "id": "F07",
       "subsystem": "mq-io",
       "title": "Pure-Rust streaming MzMlReader (32/64-bit IEEE-754, zlib + uncompressed, profile 3-point parabolic centroiding)",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F08",
       "subsystem": "mq-io",
       "title": "Pure-Rust AplReader and AplWriter (UTF-8 BOM, charge suffix parity with MaxQuant AplParser)",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F09",
       "subsystem": "mq-io",
       "title": "Pure-Rust BrukerTdfReader (.d/analysis.tdf SQLite + zstd frame decompression + TOF-to-m/z & 1/K0 mobility calibration)",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F10",
       "subsystem": "mq-io",
       "title": "Zero-disk-landing ThermoRawStreamReader streaming stdout mzML from ThermoRawFileParser",
-      "passes": false
+      "passes": true
     },
     {
       "id": "F11",

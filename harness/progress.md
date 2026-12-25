@@ -15,3 +15,8 @@
 ## Rulings & Execution Log
 
 - **2026-12-25 19:08**: Characterized Stock MaxQuant v2.7.5.0 `MqUtil.Mol.Molecule`, `MqUtil.Mol.AminoAcids`, and `MqUtil.Ms.Decoy.DecoyStrategyRevert("KR").ProcessProtein(seq, false)` (`"MABCDKPEFGHRXYZ" -> "ZYRXHGFEKPDCBAM"`). Recorded exact IEEE-754 hex bit patterns in `PARITY-CONTRACT.md`.
+- **Task 1 & 2 (`mq-core`, `F01`–`F06`)**: complete (commits `4398939..62d5729`, 19/19 tests passing, `6/24` features passing, review clean: `Spec ✅` / `Approved`).
+  - `Task 1-2: minor (deferred)`: `crates/mq-core/src/digest.rs:649` add `+ 1e-9` FP guard matching line 690.
+  - `Task 1-2: minor (deferred)`: `crates/mq-core/src/fasta.rs:219` & `digest.rs:531` explicit `u32::try_from` check on >4 GB metagenomic FASTA arenas.
+  - `Task 1-2: minor (deferred)`: `crates/mq-core/src/mqpar.rs:527` non-empty invalid numeric XML literal warning/error.
+  - `Task 1-2: minor (deferred)`: `crates/mq-core/src/chem.rs:88` `Charge` overload convenience wrapper.
