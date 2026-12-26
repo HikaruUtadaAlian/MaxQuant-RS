@@ -7,7 +7,7 @@ use mq_andromeda::{
     resolve_entry_mod_state_into, search_spectra_bruteforce, search_spectra_indexed,
     FragmentGenConfig, RawPsmHit, ResolvedModState, TheoreticalIons,
 };
-use mq_core::chem::neutral_mass_to_mz;
+use mq_core::chem::{mz_to_neutral_mass, neutral_mass_to_mz};
 use mq_core::{
     DatabaseIndex, DigestAndModParams, LcmsRunType, ModificationDef, ModificationRegistry, MqPar,
     MsmsAnalyzerParams, MsmsParamsSet, ProteinArena, Tolerance,
@@ -23,8 +23,8 @@ use mq_ms1::{
     PreparedMs2Spectrum,
 };
 use mq_quant::{
-    assign_psm_ms1_intensities, extract_and_correct_reporters, match_between_runs_matrix,
-    solve_maxlfq_profile, ReporterQuant,
+    assign_psm_ms1_features, delayed_normalize_mbr_matrix, extract_and_correct_reporters,
+    match_between_runs_matrix, solve_maxlfq_profile, ReporterQuant,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -73,13 +73,23 @@ fn load_registry(mods_xml: Option<&Path>, mqpar_path: &Path) -> Result<Modificat
     if let Some(p) = mods_xml {
         let xml = std::fs::read_to_string(p)
             .with_context(|| format!("failed to read modifications.xml at {}", p.display()))?;
-        reg.load_and_merge_xml(&xml)?;
+        reg.load_and_merge_xml(&xml)
+            .with_context(|| format!("failed to parse modifications.xml at {}", p.display()))?;
     } else if let Some(parent) = mqpar_path.parent() {
         let sibling = parent.join("modifications.xml");
         if sibling.is_file() {
-            if let Ok(xml) = std::fs::read_to_string(&sibling) {
-                let _ = reg.load_and_merge_xml(&xml);
-            }
+            let xml = std::fs::read_to_string(&sibling).with_context(|| {
+                format!(
+                    "failed to read sibling modifications.xml at {}",
+                    sibling.display()
+                )
+            })?;
+            reg.load_and_merge_xml(&xml).with_context(|| {
+                format!(
+                    "failed to parse sibling modifications.xml at {}",
+                    sibling.display()
+                )
+            })?;
         }
     }
     Ok(reg)
@@ -348,7 +358,20 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
         .num_threads(active_threads)
         .build_global();
 
+    if mqpar.parameter_groups.len() > 1 || mqpar.param_group_indices.iter().any(|&idx| idx != 0) {
+        anyhow::bail!(
+            "multi-parameterGroup mqpar.xml ({} parameterGroups) is not supported in a single execution; split distinct parameter groups into separate mqpar.xml runs",
+            mqpar.parameter_groups.len()
+        );
+    }
     let pg = mqpar.parameter_groups.first().cloned().unwrap_or_default();
+    if pg.multiplicity > 1 {
+        anyhow::bail!(
+            "SILAC multiplicity={} in mqpar.xml is not supported in the main DDA search pipeline (use multiplicity=1 or mq_pasef_dia::silac library primitives)",
+            pg.multiplicity
+        );
+    }
+    let is_ms3_reporter_mode = pg.lcms_run_type == LcmsRunType::ReporterIonMs3;
     let is_reporter_mode = matches!(
         pg.lcms_run_type,
         LcmsRunType::ReporterIonMs2 | LcmsRunType::ReporterIonMs3
@@ -459,9 +482,32 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
             let mut reporters_by_scan = FxHashMap::default();
             if is_reporter_mode {
                 let rep_tol = Tolerance::ppm(25.0);
-                for s in &ms2_scans {
-                    let rq = extract_and_correct_reporters(s, &pg.isobaric_labels, rep_tol);
-                    reporters_by_scan.insert(s.scan_number.0, rq);
+                if is_ms3_reporter_mode {
+                    let mut last_ms2_scan_no: Option<u32> = None;
+                    let mut ms3_count = 0_usize;
+                    for s in &raw_run.scans {
+                        if s.ms_level == MsLevel::Ms2 && s.precursor_mz.unwrap_or(0.0) > 0.0 {
+                            last_ms2_scan_no = Some(s.scan_number.0);
+                        } else if s.ms_level == MsLevel::Ms3 {
+                            ms3_count += 1;
+                            if let Some(parent_ms2) = last_ms2_scan_no {
+                                let rq =
+                                    extract_and_correct_reporters(s, &pg.isobaric_labels, rep_tol);
+                                reporters_by_scan.insert(parent_ms2, rq);
+                            }
+                        }
+                    }
+                    if ms3_count == 0 {
+                        anyhow::bail!(
+                            "lcmsRunType is set to Reporter MS3, but run {} contains zero MS3 scans",
+                            raw_path.display()
+                        );
+                    }
+                } else {
+                    for s in &ms2_scans {
+                        let rq = extract_and_correct_reporters(s, &pg.isobaric_labels, rep_tol);
+                        reporters_by_scan.insert(s.scan_number.0, rq);
+                    }
                 }
             }
 
@@ -818,15 +864,32 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
         })
         .collect();
 
-    let anchor_abs_ppms: Vec<f64> = psm_candidates
+    let n_runs = prepared_runs.len();
+    let mut per_run_ppm_cut = vec![pg.main_search_tol_ppm; n_runs];
+    for (r_idx, cut_slot) in per_run_ppm_cut.iter_mut().enumerate() {
+        let anchor_abs_ppms: Vec<f64> = psm_candidates
+            .iter()
+            .filter(|c| {
+                c.raw_file_idx == r_idx
+                    && !c.is_decoy
+                    && c.hit.score >= 85.0
+                    && c.hit.delta_score >= 15.0
+            })
+            .map(|c| c.mass_error_ppm.abs())
+            .collect();
+        *cut_slot = adaptive_calibrated_ppm_cutoff(&anchor_abs_ppms, pg.main_search_tol_ppm);
+    }
+    if per_run_ppm_cut
         .iter()
-        .filter(|c| !c.is_decoy && c.hit.score >= 85.0 && c.hit.delta_score >= 15.0)
-        .map(|c| c.mass_error_ppm.abs())
-        .collect();
-    let calibrated_ppm_cut =
-        adaptive_calibrated_ppm_cutoff(&anchor_abs_ppms, pg.main_search_tol_ppm);
-    if calibrated_ppm_cut < pg.main_search_tol_ppm {
-        psm_candidates.retain(|c| c.mass_error_ppm.abs() <= calibrated_ppm_cut);
+        .any(|&cut| cut < pg.main_search_tol_ppm)
+    {
+        psm_candidates.retain(|c| {
+            let cut = per_run_ppm_cut
+                .get(c.raw_file_idx)
+                .copied()
+                .unwrap_or(pg.main_search_tol_ppm);
+            c.mass_error_ppm.abs() <= cut
+        });
     }
 
     compute_pep_and_qvalues(&mut psm_candidates);
@@ -842,14 +905,32 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
     let protein_groups =
         assemble_razor_protein_groups(&validated_psms, &main_db, &arena, mqpar.protein_fdr);
 
+    // Recalibrate each run's 3D Ms1FeatureMap into the same calibrated m/z frame used by PSMs & MBR (M2)
     let feature_maps: Vec<Ms1FeatureMap> = prepared_runs
         .iter()
-        .map(|r| r.feature_map.clone())
+        .zip(recalibrators.iter())
+        .map(|(r, recal)| {
+            let mut fmap = r.feature_map.clone();
+            for feat in &mut fmap.features {
+                let cal_mz = recal.recalibrate_mz(feat.monoisotopic_mz, feat.rt_apex_min);
+                feat.monoisotopic_mz = cal_mz;
+                feat.neutral_mass = mz_to_neutral_mass(cal_mz, feat.charge);
+            }
+            fmap.features.sort_by(|a, b| {
+                a.monoisotopic_mz
+                    .total_cmp(&b.monoisotopic_mz)
+                    .then_with(|| a.rt_apex_min.total_cmp(&b.rt_apex_min))
+                    .then_with(|| a.charge.cmp(&b.charge))
+            });
+            fmap
+        })
         .collect();
-    let n_runs = prepared_runs.len();
-    let psm_ms1_intensities = assign_psm_ms1_intensities(&validated_psms, &feature_maps, 7.0, 0.3);
+    let psm_ms1_feat_pairs = assign_psm_ms1_features(&validated_psms, &feature_maps, 7.0, 0.3);
+    let psm_ms1_intensities: Vec<f64> = psm_ms1_feat_pairs.iter().map(|&(v, _)| v).collect();
+    let psm_ms1_feature_ids: Vec<Option<(usize, u32)>> =
+        psm_ms1_feat_pairs.into_iter().map(|(_, fid)| fid).collect();
 
-    let mbr_matrix = match_between_runs_matrix(
+    let mut mbr_matrix = match_between_runs_matrix(
         &validated_psms,
         &psm_ms1_intensities,
         &feature_maps,
@@ -858,6 +939,7 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
         pg.main_search_tol_ppm,
         0.7,
     );
+    let _norm_scales = delayed_normalize_mbr_matrix(&mut mbr_matrix, n_runs);
 
     // Compute MaxLFQ per protein group across runs
     let mut pep_keys_by_pep_id: FxHashMap<u32, Vec<(u32, u8)>> = FxHashMap::default();
@@ -914,6 +996,10 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
     let proc_dir = combined_dir.join("proc");
 
     let run_names: Vec<String> = prepared_runs.iter().map(|r| r.run_name.clone()).collect();
+    let run_submitted_ms2: Vec<usize> = prepared_runs
+        .iter()
+        .map(|r| r.second_peptide_candidates.len())
+        .collect();
     let experiments: Vec<String> = if mqpar.experiments.len() == n_runs
         && mqpar.experiments.iter().all(|s| !s.trim().is_empty())
     {
@@ -928,6 +1014,7 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
         reg: &reg,
         main_db: &main_db,
         run_names: &run_names,
+        run_submitted_ms2: &run_submitted_ms2,
         experiments: &experiments,
         isobaric_channels: if is_reporter_mode {
             &pg.isobaric_labels
@@ -936,6 +1023,7 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
         },
         validated_psms: &validated_psms,
         psm_ms1_intensities: &psm_ms1_intensities,
+        psm_ms1_feature_ids: &psm_ms1_feature_ids,
         psm_reporters: &psm_reporters,
         protein_groups: &protein_groups,
         protein_lfq_by_exp: &protein_lfq_by_exp,

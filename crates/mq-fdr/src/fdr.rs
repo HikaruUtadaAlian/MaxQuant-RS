@@ -45,20 +45,39 @@ pub fn filter_psms_by_fdr(
                 psm_discriminant_score(&psms[b]).total_cmp(&psm_discriminant_score(&psms[a]))
             })
             .then_with(|| psms[b].hit.score.total_cmp(&psms[a].hit.score))
-            .then_with(|| psms[a].is_decoy.cmp(&psms[b].is_decoy))
+            .then_with(|| psms[b].hit.delta_score.total_cmp(&psms[a].hit.delta_score))
+            .then_with(|| psms[b].is_decoy.cmp(&psms[a].is_decoy))
     });
 
+    let same_rank_key = |a: usize, b: usize| -> bool {
+        (psms[a].pep - psms[b].pep).abs() <= 1e-15
+            && (psm_discriminant_score(&psms[a]) - psm_discriminant_score(&psms[b])).abs() <= 1e-12
+            && (psms[a].hit.score - psms[b].hit.score).abs() <= 1e-12
+            && (psms[a].hit.delta_score - psms[b].hit.delta_score).abs() <= 1e-12
+    };
+
     let m = eligible.len();
-    let mut raw_fdr = Vec::with_capacity(m);
+    let mut raw_fdr = vec![1.0_f64; m];
     let mut targets = 0_usize;
     let mut decoys = 0_usize;
-    for &idx in &eligible {
-        if psms[idx].is_decoy {
-            decoys += 1;
-        } else {
-            targets += 1;
+    let mut g_start = 0_usize;
+    while g_start < m {
+        let mut g_end = g_start + 1;
+        while g_end < m && same_rank_key(eligible[g_start], eligible[g_end]) {
+            g_end += 1;
         }
-        raw_fdr.push(((decoys as f64) / (targets.max(1) as f64)).min(1.0));
+        for &idx in &eligible[g_start..g_end] {
+            if psms[idx].is_decoy {
+                decoys += 1;
+            } else {
+                targets += 1;
+            }
+        }
+        let group_fdr = ((decoys as f64) / (targets.max(1) as f64)).min(1.0);
+        for slot in &mut raw_fdr[g_start..g_end] {
+            *slot = group_fdr;
+        }
+        g_start = g_end;
     }
 
     let mut q_vals = vec![1.0_f64; m];
@@ -68,31 +87,37 @@ pub fn filter_psms_by_fdr(
         q_vals[r] = min_q;
     }
 
-    // Separate modified-peptide subgroup FDR (matching MaxQuant `separateFdrForModifications = True`
-    // so abundant unmodified housekeeping PSMs cannot subsidize high-PEP modified decoys into Sites.txt)
+    // Strict empirical modified-peptide subgroup FDR (no ad-hoc decoy zeroing or exemptions: C1)
     let has_unmod = eligible.iter().any(|&idx| !psms[idx].is_modified);
     let mod_positions: Vec<usize> = (0..m).filter(|&r| psms[eligible[r]].is_modified).collect();
     let mut mod_q_ok = vec![true; m];
     if has_unmod && mod_positions.len() >= 25 {
-        let mut mod_raw = Vec::with_capacity(mod_positions.len());
+        let mut mod_raw = vec![1.0_f64; mod_positions.len()];
         let mut m_targets = 0_usize;
         let mut m_decoys = 0_usize;
-        for &r in &mod_positions {
-            let cand = &psms[eligible[r]];
-            if cand.is_decoy {
-                m_decoys += 1;
-            } else {
-                m_targets += 1;
+        let mut mg_start = 0_usize;
+        while mg_start < mod_positions.len() {
+            let mut mg_end = mg_start + 1;
+            while mg_end < mod_positions.len()
+                && same_rank_key(
+                    eligible[mod_positions[mg_start]],
+                    eligible[mod_positions[mg_end]],
+                )
+            {
+                mg_end += 1;
             }
-            // Allow at most 1 statistical decoy (`ceil(0.01 * m_targets) = 1`) in small (<100 target)
-            // modified cohorts when PEP < 0.35 (already passing global 1% q-value), while still blocking
-            // >=2 decoys or high-PEP noise tails.
-            let eff_decoys = if m_targets < 100 && m_decoys == 1 && cand.pep < 0.35 {
-                0_usize
-            } else {
-                m_decoys
-            };
-            mod_raw.push(((eff_decoys as f64) / (m_targets.max(1) as f64)).min(1.0));
+            for &r in &mod_positions[mg_start..mg_end] {
+                if psms[eligible[r]].is_decoy {
+                    m_decoys += 1;
+                } else {
+                    m_targets += 1;
+                }
+            }
+            let mfdr = ((m_decoys as f64) / (m_targets.max(1) as f64)).min(1.0);
+            for slot in &mut mod_raw[mg_start..mg_end] {
+                *slot = mfdr;
+            }
+            mg_start = mg_end;
         }
         let mut min_mq = 1.0_f64;
         for (k, &r) in mod_positions.iter().enumerate().rev() {
@@ -285,10 +310,10 @@ mod tests {
     }
 
     #[test]
-    fn separate_modified_fdr_allows_single_low_pep_decoy_in_small_modified_cohort_below_100_targets(
-    ) {
+    fn c1_small_sample_50_modified_targets_plus_1_top_decoy_is_strictly_rejected_at_1pct_fdr() {
+        // GPT-6.3xhigh Astra C1 counterexample: 50 modified targets + 1 modified decoy at top rank
+        // has empirical D/T >= 1/50 = 2.0% > 1.0% everywhere and MUST NOT zero out the decoy count!
         let mut psms = Vec::new();
-        // 400 clean unmodified target PSMs
         for i in 0..400_u32 {
             psms.push(PsmCandidate {
                 raw_file_idx: 0,
@@ -312,17 +337,30 @@ mod tests {
                 mass_error_ppm: 0.3,
                 peptide_len: 11,
                 missed_cleavages: 0,
-                pep: 1.0,
-                q_value: 1.0,
+                pep: 0.001,
+                q_value: 0.0,
                 localizations: Vec::new(),
             });
         }
-        // 75 genuine modified target PSMs from Score 150 down to 55 (< 100 targets, like PXD051809!)
-        for j in 0..75_u32 {
+        psms.push(PsmCandidate {
+            is_decoy: true,
+            is_modified: true,
+            pep: 0.02,
+            hit: RawPsmHit {
+                scan_number: ScanNumber(3000),
+                mod_peptide_idx: 3000,
+                peptide_id: PeptideId(3000),
+                score: 160.0,
+                delta_score: 35.0,
+                ..psms[0].hit
+            },
+            ..psms[0].clone()
+        });
+        for j in 0..50_u32 {
             let id = 1000 + j;
             psms.push(PsmCandidate {
                 is_modified: true,
-                peptide_len: 11,
+                pep: 0.02,
                 hit: RawPsmHit {
                     scan_number: ScanNumber(id),
                     mod_peptide_idx: id,
@@ -334,37 +372,65 @@ mod tests {
                 ..psms[0].clone()
             });
         }
-        // 1 statistical single decoy around rank #30 of the modified cohort (1 / 75 = 1.33%, expected PEP FDR < 1%)
-        psms.push(PsmCandidate {
-            is_decoy: true,
-            is_modified: true,
-            peptide_len: 11,
-            hit: RawPsmHit {
-                scan_number: ScanNumber(3000),
-                mod_peptide_idx: 3000,
-                peptide_id: PeptideId(3000),
-                score: 112.0,
-                delta_score: 20.0,
-                ..psms[0].hit
-            },
-            ..psms[0].clone()
-        });
 
-        compute_pep_and_qvalues(&mut psms);
-        // Simulate real PXD051809 length-bucket plateau where global 1% FDR passes up to PEP ~ 0.15
-        for p in &mut psms {
-            if p.is_modified && p.hit.score <= 112.5 {
-                p.pep = 0.14;
-            }
-        }
         let validated = filter_psms_by_fdr(&psms, 0.01, 40.0, 6.0, 0.0, 0.0);
         let mod_targets = validated
             .iter()
             .filter(|v| v.candidate.is_modified && !v.candidate.is_decoy)
             .count();
+        assert_eq!(
+            mod_targets, 0,
+            "50 modified targets behind 1 top decoy has minimum D/T = 1/50 = 2% > 1% and must not be exempted to 0% FDR: got {mod_targets}"
+        );
+    }
+
+    #[test]
+    fn c2_tied_targets_and_decoys_do_not_receive_optimistic_zero_qvalue() {
+        let mut psms = Vec::new();
+        for i in 0..6_u32 {
+            let is_decoy = i >= 4;
+            psms.push(PsmCandidate {
+                raw_file_idx: 0,
+                rt_min: 10.0,
+                precursor_intensity: 1e6,
+                hit: RawPsmHit {
+                    scan_number: ScanNumber(i + 1),
+                    mod_peptide_idx: i + 1,
+                    peptide_id: PeptideId(i + 1),
+                    score: 95.0,
+                    delta_score: 20.0,
+                    matched_peaks: 8,
+                    theo_neutral_mass: 1100.0,
+                    obs_mz: 551.0,
+                    charge: 2,
+                    is_second_peptide: false,
+                },
+                is_decoy,
+                is_contaminant: false,
+                is_modified: true,
+                mass_error_ppm: 0.2,
+                peptide_len: 10,
+                missed_cleavages: 0,
+                pep: 1.0,
+                q_value: 1.0,
+                localizations: Vec::new(),
+            });
+        }
+
+        compute_pep_and_qvalues(&mut psms);
+        for (i, p) in psms.iter().enumerate() {
+            assert!(
+                p.q_value >= 0.49,
+                "tied candidate {i} (is_decoy={}) must have group q_value >= 0.5, got {}",
+                p.is_decoy,
+                p.q_value
+            );
+        }
+        let validated = filter_psms_by_fdr(&psms, 0.01, 40.0, 6.0, 0.0, 0.0);
         assert!(
-            mod_targets >= 65,
-            "single statistical decoy in <100 modified cohort at PEP=0.14 must not truncate at rank 30: got {mod_targets}/75"
+            validated.is_empty(),
+            "tied 4-target/2-decoy group (D/T = 0.5) must not pass 1% FDR: got {}",
+            validated.len()
         );
     }
 }

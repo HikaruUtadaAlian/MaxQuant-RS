@@ -9,7 +9,7 @@ use mq_core::{
 };
 use mq_fdr::{ModificationSiteRow, ProteinGroupRecord, ValidatedPsm};
 use mq_quant::ReporterQuant;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub struct TableWriteContext<'a> {
     pub mqpar: &'a MqPar,
@@ -17,13 +17,62 @@ pub struct TableWriteContext<'a> {
     pub reg: &'a ModificationRegistry,
     pub main_db: &'a DatabaseIndex,
     pub run_names: &'a [String],
+    pub run_submitted_ms2: &'a [usize],
     pub experiments: &'a [String],
     pub isobaric_channels: &'a [IsobaricLabelInfo],
     pub validated_psms: &'a [ValidatedPsm],
     pub psm_ms1_intensities: &'a [f64],
+    pub psm_ms1_feature_ids: &'a [Option<(usize, u32)>],
     pub psm_reporters: &'a [Option<ReporterQuant>],
     pub protein_groups: &'a [ProteinGroupRecord],
     pub protein_lfq_by_exp: &'a [Vec<f64>],
+}
+
+fn build_export_id_maps(
+    validated_psms: &[ValidatedPsm],
+) -> (FxHashMap<PeptideId, u32>, FxHashMap<u32, u32>) {
+    let mut pep_keys: Vec<PeptideId> = validated_psms
+        .iter()
+        .map(|v| v.candidate.hit.peptide_id)
+        .collect();
+    pep_keys.sort_unstable_by_key(|k| k.0);
+    pep_keys.dedup();
+    let pep_map: FxHashMap<PeptideId, u32> = pep_keys
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| (k, i as u32))
+        .collect();
+
+    let mut mpep_keys: Vec<u32> = validated_psms
+        .iter()
+        .map(|v| v.candidate.hit.mod_peptide_idx)
+        .collect();
+    mpep_keys.sort_unstable();
+    mpep_keys.dedup();
+    let mpep_map: FxHashMap<u32, u32> = mpep_keys
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| (k, i as u32))
+        .collect();
+
+    (pep_map, mpep_map)
+}
+
+#[inline]
+fn psm_feature_dedup_key(
+    ctx: &TableWriteContext<'_>,
+    p_idx: usize,
+    vpsm: &ValidatedPsm,
+) -> (usize, u32, bool) {
+    if let Some(Some((r_idx, fid))) = ctx.psm_ms1_feature_ids.get(p_idx) {
+        (*r_idx, *fid, true)
+    } else {
+        (
+            vpsm.candidate.raw_file_idx,
+            vpsm.candidate.hit.scan_number.0,
+            false,
+        )
+    }
 }
 
 fn join_accessions(arena: &ProteinArena, pids: &[ProteinId]) -> String {
@@ -174,6 +223,8 @@ pub fn write_modification_sites_table(
         "\tReverse\tPotential contaminant\tid\tPeptide IDs\tMod. peptide IDs\tMS/MS IDs\tBest localization MS/MS ID\tBest localization raw file\tBest localization scan number"
     )?;
 
+    let (pep_export_map, mod_pep_export_map) = build_export_id_maps(ctx.validated_psms);
+
     for row in rows {
         let prots_str = join_accessions(ctx.arena, &row.proteins);
         let pos_str = row
@@ -210,16 +261,20 @@ pub fn write_modification_sites_table(
         let mut pep_ids: Vec<u32> = Vec::new();
         let mut mod_pep_ids: Vec<u32> = Vec::new();
         let mut msms_ids: Vec<u32> = Vec::new();
+        let mut seen_site_feats: FxHashSet<(usize, u32, bool)> = FxHashSet::default();
 
         for &p_idx in &row.supporting_psm_indices {
             let Some(vpsm) = ctx.validated_psms.get(p_idx) else {
                 continue;
             };
             let int_v = ctx.psm_ms1_intensities.get(p_idx).copied().unwrap_or(0.0);
-            total_int += int_v;
-            let raw_idx = vpsm.candidate.raw_file_idx;
-            if raw_idx < exp_int.len() {
-                exp_int[raw_idx] += int_v;
+            let fkey = psm_feature_dedup_key(ctx, p_idx, vpsm);
+            if seen_site_feats.insert(fkey) {
+                total_int += int_v;
+                let raw_idx = vpsm.candidate.raw_file_idx;
+                if raw_idx < exp_int.len() {
+                    exp_int[raw_idx] += int_v;
+                }
             }
             if let Some(Some(rq)) = ctx.psm_reporters.get(p_idx) {
                 for c in 0..n_ch.min(rq.corrected.len()) {
@@ -227,25 +282,35 @@ pub fn write_modification_sites_table(
                     rep_raw[c] += rq.raw[c];
                 }
             }
-            let pid = vpsm.candidate.hit.peptide_id.0;
-            if !pep_ids.contains(&pid) {
-                pep_ids.push(pid);
+            let pid_export = pep_export_map
+                .get(&vpsm.candidate.hit.peptide_id)
+                .copied()
+                .unwrap_or(vpsm.candidate.hit.peptide_id.0);
+            if !pep_ids.contains(&pid_export) {
+                pep_ids.push(pid_export);
             }
-            let mpid = vpsm.candidate.hit.mod_peptide_idx;
-            if !mod_pep_ids.contains(&mpid) {
-                mod_pep_ids.push(mpid);
+            let mpid_export = mod_pep_export_map
+                .get(&vpsm.candidate.hit.mod_peptide_idx)
+                .copied()
+                .unwrap_or(vpsm.candidate.hit.mod_peptide_idx);
+            if !mod_pep_ids.contains(&mpid_export) {
+                mod_pep_ids.push(mpid_export);
             }
             msms_ids.push(vpsm.psm_id);
         }
 
         for (b_idx, bucket) in row.multiplicity_psm_indices.iter().enumerate() {
+            let mut seen_bucket_feats: FxHashSet<(usize, u32, bool)> = FxHashSet::default();
             for &p_idx in bucket {
-                let int_v = ctx.psm_ms1_intensities.get(p_idx).copied().unwrap_or(0.0);
-                mult_int[b_idx] += int_v;
                 if let Some(vpsm) = ctx.validated_psms.get(p_idx) {
-                    let raw_idx = vpsm.candidate.raw_file_idx;
-                    if raw_idx < exp_mult_int.len() {
-                        exp_mult_int[raw_idx][b_idx] += int_v;
+                    let fkey = psm_feature_dedup_key(ctx, p_idx, vpsm);
+                    if seen_bucket_feats.insert(fkey) {
+                        let int_v = ctx.psm_ms1_intensities.get(p_idx).copied().unwrap_or(0.0);
+                        mult_int[b_idx] += int_v;
+                        let raw_idx = vpsm.candidate.raw_file_idx;
+                        if raw_idx < exp_mult_int.len() {
+                            exp_mult_int[raw_idx][b_idx] += int_v;
+                        }
                     }
                 }
             }
@@ -455,35 +520,63 @@ pub fn write_standard_tables(txt_dir: &Path, ctx: &TableWriteContext<'_>) -> Res
         w_ev.flush()?;
     }
 
-    // 2. peptides.txt & modificationSpecificPeptides.txt
+    // 2. peptides.txt & modificationSpecificPeptides.txt (deduplicating MS1 features across repeated MS2 triggers: C6)
     {
         let mut by_pep: FxHashMap<PeptideId, (f64, f64, f64, usize, bool, bool)> =
             FxHashMap::default();
         let mut by_mod_pep: FxHashMap<u32, (f64, f64, f64, usize, bool, bool)> =
             FxHashMap::default();
+        let mut seen_pep_feats: FxHashSet<(PeptideId, usize, u32, bool)> = FxHashSet::default();
+        let mut seen_mpep_feats: FxHashSet<(u32, usize, u32, bool)> = FxHashSet::default();
 
         for (idx, vpsm) in ctx.validated_psms.iter().enumerate() {
             let c = &vpsm.candidate;
             let int_v = ctx.psm_ms1_intensities.get(idx).copied().unwrap_or(0.0);
+            let fkey = psm_feature_dedup_key(ctx, idx, vpsm);
+            let pep_int_add = if seen_pep_feats.insert((c.hit.peptide_id, fkey.0, fkey.1, fkey.2)) {
+                int_v
+            } else {
+                0.0
+            };
+            let mpep_int_add =
+                if seen_mpep_feats.insert((c.hit.mod_peptide_idx, fkey.0, fkey.1, fkey.2)) {
+                    int_v
+                } else {
+                    0.0
+                };
             by_pep
                 .entry(c.hit.peptide_id)
                 .and_modify(|e| {
                     e.0 = e.0.min(c.pep);
                     e.1 = e.1.max(c.hit.score);
-                    e.2 += int_v;
+                    e.2 += pep_int_add;
                     e.3 += 1;
                 })
-                .or_insert((c.pep, c.hit.score, int_v, 1, c.is_decoy, c.is_contaminant));
+                .or_insert((
+                    c.pep,
+                    c.hit.score,
+                    pep_int_add,
+                    1,
+                    c.is_decoy,
+                    c.is_contaminant,
+                ));
 
             by_mod_pep
                 .entry(c.hit.mod_peptide_idx)
                 .and_modify(|e| {
                     e.0 = e.0.min(c.pep);
                     e.1 = e.1.max(c.hit.score);
-                    e.2 += int_v;
+                    e.2 += mpep_int_add;
                     e.3 += 1;
                 })
-                .or_insert((c.pep, c.hit.score, int_v, 1, c.is_decoy, c.is_contaminant));
+                .or_insert((
+                    c.pep,
+                    c.hit.score,
+                    mpep_int_add,
+                    1,
+                    c.is_decoy,
+                    c.is_contaminant,
+                ));
         }
 
         let mut w_pep = BufWriter::new(File::create(txt_dir.join("peptides.txt"))?);
@@ -627,10 +720,15 @@ pub fn write_standard_tables(txt_dir: &Path, ctx: &TableWriteContext<'_>) -> Res
                 .collect();
             distinct_peps.sort_unstable();
             distinct_peps.dedup();
+            let submitted_ms2 = ctx
+                .run_submitted_ms2
+                .get(r_idx)
+                .copied()
+                .unwrap_or(run_psms.len());
             writeln!(
                 w_sum,
                 "{r_name}\t{exp_name}\t{}\t{}\t{}",
-                run_psms.len(),
+                submitted_ms2,
                 run_psms.len(),
                 distinct_peps.len()
             )?;

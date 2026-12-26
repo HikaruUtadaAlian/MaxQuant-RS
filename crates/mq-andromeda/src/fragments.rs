@@ -39,8 +39,15 @@ impl TheoreticalIons {
     #[inline]
     fn push_dependent(&mut self, mz: f64, parent_idx: i16) {
         if mz > 0.0 {
-            self.mzs.push(mz);
-            self.dependent_parent.push(parent_idx);
+            let dup = self
+                .mzs
+                .iter()
+                .zip(self.dependent_parent.iter())
+                .any(|(&em, &ep)| ep == parent_idx && (em - mz).abs() < 1e-9);
+            if !dup {
+                self.mzs.push(mz);
+                self.dependent_parent.push(parent_idx);
+            }
         }
     }
 }
@@ -646,5 +653,43 @@ mod tests {
             "Andromeda search with HigherCharges=true must also match singlet y_6(2+) on z=2 precursor (5 peaks), got {}",
             hit_2p.matched_peaks
         );
+    }
+
+    #[test]
+    fn m3_multi_phospho_same_neutral_loss_is_not_emitted_twice_per_parent_ion() {
+        // AS(Phospho)S(Phospho)PR: b_3 covers BOTH phosphorylated serines (pos 1 and pos 2),
+        // both carrying identical 97.976895 Da H3PO4 dependent loss. b_3 - 97.976895 must appear ONCE!
+        let seq = b"ASSPR";
+        let phos = 79.966_331_f64;
+        let h3po4 = 97.976_895_f64;
+        let ions = generate_theoretical_ions(
+            seq,
+            &[0.0, phos, phos, 0.0, 0.0],
+            0.0,
+            0.0,
+            &[(1, h3po4), (2, h3po4)],
+            FragmentGenConfig {
+                water_loss: false,
+                ammonia_loss: false,
+                dependent_losses: true,
+                use_a2_instead_of_b1: false,
+                ..FragmentGenConfig::default()
+            },
+        );
+        // Check that no two dependent ions share the exact same (dependent_parent, mz)
+        for i in 0..ions.mzs.len() {
+            if ions.dependent_parent[i] < 0 {
+                continue;
+            }
+            for j in (i + 1)..ions.mzs.len() {
+                assert!(
+                    !(ions.dependent_parent[i] == ions.dependent_parent[j]
+                        && (ions.mzs[i] - ions.mzs[j]).abs() < 1e-9),
+                    "duplicate dependent neutral-loss ion emitted for same parent {}: mz={}",
+                    ions.dependent_parent[i],
+                    ions.mzs[i]
+                );
+            }
+        }
     }
 }

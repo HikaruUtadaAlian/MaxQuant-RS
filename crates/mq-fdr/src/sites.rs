@@ -287,38 +287,44 @@ pub fn build_modification_site_table(
         return Vec::new();
     }
 
-    // Rank sites ascending by best PEP (tie-break descending Andromeda score, descending loc prob)
+    // Rank sites ascending by best PEP (tie-break descending Andromeda score, descending loc prob),
+    // grouping exact ties conservatively without target-favoring tie breaks or ad-hoc decoy exemptions (C1/C2).
     rows.sort_by(|a, b| {
         a.pep
             .total_cmp(&b.pep)
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| b.localization_prob.total_cmp(&a.localization_prob))
-            .then_with(|| a.is_decoy.cmp(&b.is_decoy))
+            .then_with(|| b.is_decoy.cmp(&a.is_decoy))
     });
 
+    let same_site_key = |a: &ModificationSiteRow, b: &ModificationSiteRow| -> bool {
+        (a.pep - b.pep).abs() <= 1e-15
+            && (a.score - b.score).abs() <= 1e-12
+            && (a.localization_prob - b.localization_prob).abs() <= 1e-12
+    };
+
     let m = rows.len();
-    let mut raw_fdr = Vec::with_capacity(m);
+    let mut raw_fdr = vec![1.0_f64; m];
     let mut targets = 0_usize;
     let mut decoys = 0_usize;
-    let mut cum_pep = 0.0_f64;
-    for (i, r) in rows.iter().enumerate() {
-        if r.is_decoy {
-            decoys += 1;
-        } else {
-            targets += 1;
+    let mut g_start = 0_usize;
+    while g_start < m {
+        let mut g_end = g_start + 1;
+        while g_end < m && same_site_key(&rows[g_start], &rows[g_end]) {
+            g_end += 1;
         }
-        cum_pep += r.pep.clamp(0.0, 1.0);
+        for r in &rows[g_start..g_end] {
+            if r.is_decoy {
+                decoys += 1;
+            } else {
+                targets += 1;
+            }
+        }
         let td_fdr = ((decoys as f64) / (targets.max(1) as f64)).min(1.0);
-        let pep_fdr = (cum_pep / ((i + 1) as f64)).min(1.0);
-        // On small single-run PTM cohorts (<100 sites), a single stray decoy gives 1/targets > 0.01
-        // purely from finite-sample discretization; use Bayesian expected PEP-FDR when decoys == 1
-        // while preserving exact td_fdr == 0.0 whenever decoys == 0!
-        let eff_fdr = if targets < 100 && decoys == 1 {
-            pep_fdr.min(td_fdr)
-        } else {
-            td_fdr
-        };
-        raw_fdr.push(eff_fdr);
+        for slot in &mut raw_fdr[g_start..g_end] {
+            *slot = td_fdr;
+        }
+        g_start = g_end;
     }
 
     let mut min_q = 1.0_f64;

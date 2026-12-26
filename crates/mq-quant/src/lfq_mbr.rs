@@ -3,12 +3,15 @@ use mq_fdr::ValidatedPsm;
 use mq_ms1::Ms1FeatureMap;
 use rustc_hash::FxHashMap;
 
-pub fn assign_psm_ms1_intensities(
+/// Maps each validated PSM to its matching 3D `Ms1Feature`, returning `(intensity, Option<(raw_file_idx, feature_id)>)`
+/// so downstream peptide/site/protein aggregators deduplicate chromatographic features instead of
+/// multiplying feature intensity across repeated MS2 triggers (C6).
+pub fn assign_psm_ms1_features(
     psms: &[ValidatedPsm],
     feature_maps: &[Ms1FeatureMap],
     ppm_tol: f64,
     rt_pad_min: f64,
-) -> Vec<f64> {
+) -> Vec<(f64, Option<(usize, u32)>)> {
     psms.iter()
         .map(|v| {
             let c = &v.candidate;
@@ -21,12 +24,24 @@ pub fn assign_psm_ms1_intensities(
                     rt_pad_min,
                 ) {
                     if feat.intensity_sum > 0.0 {
-                        return feat.intensity_sum;
+                        return (feat.intensity_sum, Some((c.raw_file_idx, feat.id)));
                     }
                 }
             }
-            c.precursor_intensity.max(0.0)
+            (c.precursor_intensity.max(0.0), None)
         })
+        .collect()
+}
+
+pub fn assign_psm_ms1_intensities(
+    psms: &[ValidatedPsm],
+    feature_maps: &[Ms1FeatureMap],
+    ppm_tol: f64,
+    rt_pad_min: f64,
+) -> Vec<f64> {
+    assign_psm_ms1_features(psms, feature_maps, ppm_tol, rt_pad_min)
+        .into_iter()
+        .map(|(v, _)| v)
         .collect()
 }
 
@@ -103,8 +118,10 @@ pub fn match_between_runs_matrix(
         return matrix;
     }
 
-    // Fit pairwise RT shift `delta_rt[src][dst] = median(rt_dst - rt_src)` from shared precursors
+    // Fit pairwise RT shift `delta_rt[src][dst] = median(rt_dst - rt_src)` from shared precursors,
+    // requiring at least 2 shared RT landmarks before permitting MBR transfer between `(src, dst)` (M2).
     let mut rt_shifts = vec![vec![0.0_f64; n_runs]; n_runs];
+    let mut has_rt_alignment = vec![vec![false; n_runs]; n_runs];
     for src in 0..n_runs {
         for dst in 0..n_runs {
             if src == dst {
@@ -116,8 +133,9 @@ pub fn match_between_runs_matrix(
                     diffs.push(lm_d.rt_min - lm_s.rt_min);
                 }
             }
-            if !diffs.is_empty() {
+            if diffs.len() >= 2 {
                 rt_shifts[src][dst] = median_f64(&mut diffs);
+                has_rt_alignment[src][dst] = true;
             }
         }
     }
@@ -141,6 +159,9 @@ pub fn match_between_runs_matrix(
             let mut projected_rts = Vec::new();
             let mut ref_mz = 0.0_f64;
             for (src, slot) in slots.iter().enumerate() {
+                if !has_rt_alignment[src][dst] {
+                    continue;
+                }
                 if let Some(lm_s) = *slot {
                     projected_rts.push(lm_s.rt_min + rt_shifts[src][dst]);
                     ref_mz = lm_s.theo_mz;
@@ -212,6 +233,117 @@ fn solve_dense_symmetric(a: &mut [Vec<f64>], b: &mut [f64]) -> Option<Vec<f64>> 
     Some(x)
 }
 
+/// Applies Cox et al. 2014 delayed cross-run normalization to `matrix` so systematic
+/// sample-loading offsets across runs are removed prior to per-protein `MaxLFQ` solving (C5).
+/// Returns the multiplicative run scale factors `N_0 .. N_{n_runs - 1}` applied (`I_norm = I_raw / N_r`).
+pub fn delayed_normalize_mbr_matrix(
+    matrix: &mut FxHashMap<(u32, u8), Vec<f64>>,
+    n_runs: usize,
+) -> Vec<f64> {
+    if n_runs <= 1 || matrix.is_empty() {
+        return vec![1.0; n_runs];
+    }
+
+    // Build global pairwise median log-ratios `r_{i,j} = median_p(ln(I_{p,i} / I_{p,j}))` across all shared peptide ions
+    let mut edges: Vec<(usize, usize, f64, f64)> = Vec::new();
+    let mut buf = Vec::new();
+    for i in 0..n_runs {
+        for j in (i + 1)..n_runs {
+            buf.clear();
+            for row in matrix.values() {
+                let vi = row.get(i).copied().unwrap_or(0.0);
+                let vj = row.get(j).copied().unwrap_or(0.0);
+                if vi > 0.0 && vj > 0.0 && vi.is_finite() && vj.is_finite() {
+                    buf.push((vi / vj).ln());
+                }
+            }
+            if !buf.is_empty() {
+                let w = buf.len() as f64;
+                edges.push((i, j, median_f64(&mut buf), w));
+            }
+        }
+    }
+
+    if edges.is_empty() {
+        return vec![1.0; n_runs];
+    }
+
+    let mut visited = vec![false; n_runs];
+    let mut log_scales = vec![0.0_f64; n_runs];
+    for start in 0..n_runs {
+        if visited[start] {
+            continue;
+        }
+        let mut comp = vec![start];
+        visited[start] = true;
+        let mut q = 0_usize;
+        while q < comp.len() {
+            let u = comp[q];
+            q += 1;
+            for &(a, b, _, _) in &edges {
+                if a == u && !visited[b] {
+                    visited[b] = true;
+                    comp.push(b);
+                } else if b == u && !visited[a] {
+                    visited[a] = true;
+                    comp.push(a);
+                }
+            }
+        }
+        if comp.len() <= 1 {
+            continue;
+        }
+
+        let m = comp.len();
+        let mut local_of = vec![usize::MAX; n_runs];
+        for (li, &g) in comp.iter().enumerate() {
+            local_of[g] = li;
+        }
+        let dim = m - 1;
+        let mut mat = vec![vec![0.0_f64; dim]; dim];
+        let mut rhs = vec![0.0_f64; dim];
+        for &(gi, gj, rij, w) in &edges {
+            let li = local_of[gi];
+            let lj = local_of[gj];
+            if li == usize::MAX || lj == usize::MAX {
+                continue;
+            }
+            if li > 0 {
+                mat[li - 1][li - 1] += w;
+                rhs[li - 1] += w * rij;
+            }
+            if lj > 0 {
+                mat[lj - 1][lj - 1] += w;
+                rhs[lj - 1] -= w * rij;
+            }
+            if li > 0 && lj > 0 {
+                mat[li - 1][lj - 1] -= w;
+                mat[lj - 1][li - 1] -= w;
+            }
+        }
+        let mut comp_logs = vec![0.0_f64; m];
+        if let Some(sol) = solve_dense_symmetric(&mut mat, &mut rhs) {
+            for k in 0..dim {
+                comp_logs[k + 1] = sol[k].clamp(-20.0, 20.0);
+            }
+        }
+        let mean_log = comp_logs.iter().sum::<f64>() / (m as f64);
+        for (li, &g) in comp.iter().enumerate() {
+            log_scales[g] = comp_logs[li] - mean_log;
+        }
+    }
+
+    let scales: Vec<f64> = log_scales.iter().map(|&ls| ls.exp()).collect();
+    for row in matrix.values_mut() {
+        for (r, slot) in row.iter_mut().take(n_runs).enumerate() {
+            if *slot > 0.0 && scales[r] > 0.0 {
+                *slot /= scales[r];
+            }
+        }
+    }
+    scales
+}
+
 pub fn solve_maxlfq_profile(
     peptide_intensities_by_run: &[Vec<f64>],
     min_ratio_count: usize,
@@ -281,7 +413,9 @@ pub fn solve_maxlfq_profile(
         }
 
         if comp.len() == 1 {
-            lfq[comp[0]] = raw_run_sums[comp[0]];
+            // Cox et al. 2014 (MaxLFQ): in multi-run experiments (`n_runs > 1`), any run lacking
+            // at least `min_ratio_count` shared peptide ratios to another run must receive 0 LFQ intensity (C5).
+            lfq[comp[0]] = 0.0;
             continue;
         }
 
@@ -437,6 +571,33 @@ mod tests {
             (pep2[1] - 3.75e6).abs() < 1.0,
             "expected MBR transfer 3.75e6, got {:?}",
             pep2
+        );
+    }
+
+    #[test]
+    fn c5_maxlfq_zeros_isolated_runs_below_min_ratio_count_and_applies_delayed_normalization() {
+        // 1. Two runs sharing only 1 peptide row when min_ratio_count = 2 -> 0 valid ratio edges -> MUST output [0.0, 0.0]!
+        let single_shared = vec![vec![1.0e6, 2.0e6]];
+        let lfq_isolated = solve_maxlfq_profile(&single_shared, 2);
+        assert_eq!(
+            lfq_isolated,
+            vec![0.0, 0.0],
+            "runs with < min_ratio_count shared peptides must output 0.0 LFQ intensity, got {lfq_isolated:?}"
+        );
+
+        // 2. Delayed normalization: Run 1 has a 3.0x sample-loading excess across 20 background peptides,
+        // while target protein is truly 1:1 (so unnormalized raw intensity in Run 1 is 3.0x!).
+        let mut mat: FxHashMap<(u32, u8), Vec<f64>> = FxHashMap::default();
+        for p in 0..20_u32 {
+            mat.insert((p, 2), vec![1.0e6, 3.0e6]);
+        }
+        let scales = delayed_normalize_mbr_matrix(&mut mat, 2);
+        assert_eq!(scales.len(), 2);
+        let rows: Vec<Vec<f64>> = (0..3_u32).map(|p| mat[&(p, 2)].clone()).collect();
+        let lfq_norm = solve_maxlfq_profile(&rows, 2);
+        assert!(
+            (lfq_norm[1] / lfq_norm[0] - 1.0).abs() < 1e-3,
+            "delayed normalization must remove 3x global loading bias to recover 1:1 LFQ ratio, got {lfq_norm:?}"
         );
     }
 }

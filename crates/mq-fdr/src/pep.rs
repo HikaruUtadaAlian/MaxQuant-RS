@@ -66,7 +66,8 @@ fn fit_pava_curve(psms: &[PsmCandidate], subset: &[usize]) -> Vec<(usize, f64)> 
         db.total_cmp(&da)
             .then_with(|| psms[b].hit.score.total_cmp(&psms[a].hit.score))
             .then_with(|| psms[b].hit.delta_score.total_cmp(&psms[a].hit.delta_score))
-            .then_with(|| psms[a].is_decoy.cmp(&psms[b].is_decoy))
+            // Conservative tie-break: never place targets ahead of decoys on exact score ties (C2)
+            .then_with(|| psms[b].is_decoy.cmp(&psms[a].is_decoy))
     });
 
     // Fit isotonic PAVA on unique modified-peptide representatives (highest-discriminant PSM per
@@ -114,7 +115,9 @@ fn fit_pava_curve(psms: &[PsmCandidate], subset: &[usize]) -> Vec<(usize, f64)> 
     let mut rep_k = 0_usize;
     for &idx in &order {
         let d = psm_discriminant_score(&psms[idx]);
-        while rep_k + 1 < rep_disc.len() && rep_disc[rep_k] > d {
+        // Advance across all representatives >= d (including exact ties!) so tied candidates
+        // share the conservative end-of-tie-block PEP estimate rather than optimistic front-of-tie PEP.
+        while rep_k + 1 < rep_disc.len() && rep_disc[rep_k + 1] >= d - 1e-12 {
             rep_k += 1;
         }
         let raw_p = rep_raw_p.get(rep_k).copied().unwrap_or(1.0);
@@ -158,7 +161,9 @@ pub fn compute_pep_and_qvalues(psms: &mut [PsmCandidate]) {
         }
     }
 
-    // 3. Target-decoy step-up q-values ranked by ascending PEP (tie-break descending discriminant)
+    // 3. Target-decoy step-up q-values ranked by ascending PEP (tie-break descending discriminant),
+    // evaluating exact-score tie blocks together so indistinguishable target/decoy ties share the
+    // group's cumulative D/T ratio (C2).
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
         psms[a]
@@ -169,19 +174,37 @@ pub fn compute_pep_and_qvalues(psms: &mut [PsmCandidate]) {
             })
             .then_with(|| psms[b].hit.score.total_cmp(&psms[a].hit.score))
             .then_with(|| psms[b].hit.delta_score.total_cmp(&psms[a].hit.delta_score))
-            .then_with(|| psms[a].is_decoy.cmp(&psms[b].is_decoy))
+            .then_with(|| psms[b].is_decoy.cmp(&psms[a].is_decoy))
     });
 
-    let mut raw_fdr = Vec::with_capacity(n);
+    let same_rank_key = |a: usize, b: usize| -> bool {
+        (psms[a].pep - psms[b].pep).abs() <= 1e-15
+            && (psm_discriminant_score(&psms[a]) - psm_discriminant_score(&psms[b])).abs() <= 1e-12
+            && (psms[a].hit.score - psms[b].hit.score).abs() <= 1e-12
+            && (psms[a].hit.delta_score - psms[b].hit.delta_score).abs() <= 1e-12
+    };
+
+    let mut raw_fdr = vec![1.0_f64; n];
     let mut targets = 0_usize;
     let mut decoys = 0_usize;
-    for &idx in &order {
-        if psms[idx].is_decoy {
-            decoys += 1;
-        } else {
-            targets += 1;
+    let mut g_start = 0_usize;
+    while g_start < n {
+        let mut g_end = g_start + 1;
+        while g_end < n && same_rank_key(order[g_start], order[g_end]) {
+            g_end += 1;
         }
-        raw_fdr.push(((decoys as f64) / (targets.max(1) as f64)).min(1.0));
+        for &idx in &order[g_start..g_end] {
+            if psms[idx].is_decoy {
+                decoys += 1;
+            } else {
+                targets += 1;
+            }
+        }
+        let group_fdr = ((decoys as f64) / (targets.max(1) as f64)).min(1.0);
+        for slot in &mut raw_fdr[g_start..g_end] {
+            *slot = group_fdr;
+        }
+        g_start = g_end;
     }
 
     let mut min_q = 1.0_f64;

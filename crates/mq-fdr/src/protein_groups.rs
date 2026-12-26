@@ -239,7 +239,7 @@ pub fn assemble_razor_protein_groups(
         });
     }
 
-    // 7. Target-decoy step-up Protein Group FDR
+    // 7. Target-decoy step-up Protein Group FDR (conservative tie-grouping without target bias: C2)
     candidates.sort_by(|a, b| {
         a.best_pep
             .total_cmp(&b.best_pep)
@@ -248,20 +248,37 @@ pub fn assemble_razor_protein_groups(
                 b.razor_and_unique_peptide_count
                     .cmp(&a.razor_and_unique_peptide_count)
             })
-            .then_with(|| a.is_decoy.cmp(&b.is_decoy))
+            .then_with(|| b.is_decoy.cmp(&a.is_decoy))
     });
 
+    let same_pg_key = |a: &ProteinGroupRecord, b: &ProteinGroupRecord| -> bool {
+        (a.best_pep - b.best_pep).abs() <= 1e-15
+            && (a.score - b.score).abs() <= 1e-12
+            && a.razor_and_unique_peptide_count == b.razor_and_unique_peptide_count
+    };
+
     let m = candidates.len();
-    let mut raw_fdr = Vec::with_capacity(m);
+    let mut raw_fdr = vec![1.0_f64; m];
     let mut targets = 0_usize;
     let mut decoys = 0_usize;
-    for g in &candidates {
-        if g.is_decoy {
-            decoys += 1;
-        } else {
-            targets += 1;
+    let mut g_start = 0_usize;
+    while g_start < m {
+        let mut g_end = g_start + 1;
+        while g_end < m && same_pg_key(&candidates[g_start], &candidates[g_end]) {
+            g_end += 1;
         }
-        raw_fdr.push(((decoys as f64) / (targets.max(1) as f64)).min(1.0));
+        for g in &candidates[g_start..g_end] {
+            if g.is_decoy {
+                decoys += 1;
+            } else {
+                targets += 1;
+            }
+        }
+        let gfdr = ((decoys as f64) / (targets.max(1) as f64)).min(1.0);
+        for slot in &mut raw_fdr[g_start..g_end] {
+            *slot = gfdr;
+        }
+        g_start = g_end;
     }
 
     let mut min_q = 1.0_f64;

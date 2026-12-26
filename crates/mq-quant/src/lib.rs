@@ -9,7 +9,10 @@ pub mod lfq_mbr;
 pub mod reporter;
 
 pub use error::QuantError;
-pub use lfq_mbr::{assign_psm_ms1_intensities, match_between_runs_matrix, solve_maxlfq_profile};
+pub use lfq_mbr::{
+    assign_psm_ms1_features, assign_psm_ms1_intensities, delayed_normalize_mbr_matrix,
+    match_between_runs_matrix, solve_maxlfq_profile,
+};
 pub use reporter::{
     extract_and_correct_reporters, extract_raw_reporters, solve_isotopic_impurity_correction,
     ReporterQuant,

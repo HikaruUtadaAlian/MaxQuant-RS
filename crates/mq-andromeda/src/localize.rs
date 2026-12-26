@@ -11,7 +11,20 @@ use crate::fragments::{
     generate_theoretical_ions_with_diagnostics_into, FragmentGenConfig, TheoreticalIons,
 };
 
-const MAX_EXACT_COMBINATIONS: usize = 256;
+const MAX_EXACT_COMBINATIONS: usize = 4096;
+
+#[inline]
+fn binom_f64(n: usize, k: usize) -> f64 {
+    if k > n {
+        return 0.0;
+    }
+    let k_eff = k.min(n - k);
+    let mut acc = 1.0_f64;
+    for i in 0..k_eff {
+        acc *= ((n - i) as f64) / ((i + 1) as f64);
+    }
+    acc
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SiteLocalization {
@@ -162,9 +175,21 @@ pub fn localize_entry_ptm_sites(
     }
 
     // 3. Separate `target_mod` placements from other variable modifications
+    // Pass A: collect `initial_target_positions` first so we know which co-resident variable PTMs
+    // can legally swap onto vacated `target_mod` sites (C3.B joint PTM exchange).
     for placement in entry_mods {
         if placement.mod_id == target_mod.id && (placement.pos as usize) < len {
             initial_target_positions.push(placement.pos as usize);
+        }
+    }
+    let k_mods = initial_target_positions.len();
+    if k_mods == 0 {
+        return None;
+    }
+
+    let mut swappable_other_at: Vec<Option<(f64, Vec<f64>)>> = vec![None; len];
+    for placement in entry_mods {
+        if placement.mod_id == target_mod.id && (placement.pos as usize) < len {
             continue;
         }
         let Some(vmod) = reg.get_by_id(placement.mod_id).or_else(|| {
@@ -192,24 +217,28 @@ pub fn localize_entry_ptm_sites(
         } else {
             let idx = placement.pos as usize;
             if idx < len && !res_fixed[idx] {
-                other_var_occupied[idx] = true;
-                base_res_deltas[idx] = vmod.delta_mass;
-                for &nl in &vmod.neutral_losses {
-                    if nl > 0.0 {
-                        base_dep_losses.push((idx, nl));
-                    }
-                }
                 for &d in &vmod.diagnostic_ions {
                     push_diag(d);
+                }
+                let can_joint_swap = target_mod.matches_residue(seq[idx], idx, len)
+                    && initial_target_positions
+                        .iter()
+                        .all(|&tp| vmod.matches_residue(seq[tp], tp, len));
+                if can_joint_swap {
+                    swappable_other_at[idx] = Some((vmod.delta_mass, vmod.neutral_losses.clone()));
+                } else {
+                    other_var_occupied[idx] = true;
+                    base_res_deltas[idx] = vmod.delta_mass;
+                    for &nl in &vmod.neutral_losses {
+                        if nl > 0.0 {
+                            base_dep_losses.push((idx, nl));
+                        }
+                    }
                 }
             }
         }
     }
 
-    let k_mods = initial_target_positions.len();
-    if k_mods == 0 {
-        return None;
-    }
     for &d in &target_mod.diagnostic_ions {
         push_diag(d);
     }
@@ -245,12 +274,37 @@ pub fn localize_entry_ptm_sites(
         work_deltas.copy_from_slice(&base_res_deltas);
         work_losses.clear();
         work_losses.extend_from_slice(&base_dep_losses);
+        let mut chosen_res = [false; 256];
         for &c_idx in chosen_cand_indices {
             let res_pos = cand_positions[c_idx];
+            if res_pos < chosen_res.len() {
+                chosen_res[res_pos] = true;
+            }
             work_deltas[res_pos] = target_mod.delta_mass;
             for &nl in &target_mod.neutral_losses {
                 if nl > 0.0 {
                     work_losses.push((res_pos, nl));
+                }
+            }
+        }
+        // Place any co-resident swappable variable PTMs: stay on original site if unchosen,
+        // or relocate onto vacated `initial_target_positions` when displaced by `target_mod`.
+        let mut vacated_targets = initial_target_positions
+            .iter()
+            .copied()
+            .filter(|&tp| tp >= chosen_res.len() || !chosen_res[tp]);
+        for (orig_pos, slot_opt) in swappable_other_at.iter().enumerate() {
+            if let Some((other_delta, other_losses)) = slot_opt {
+                let dest_pos = if orig_pos < chosen_res.len() && chosen_res[orig_pos] {
+                    vacated_targets.next().unwrap_or(orig_pos)
+                } else {
+                    orig_pos
+                };
+                work_deltas[dest_pos] = *other_delta;
+                for &nl in other_losses {
+                    if nl > 0.0 {
+                        work_losses.push((dest_pos, nl));
+                    }
                 }
             }
         }
@@ -300,7 +354,9 @@ pub fn localize_entry_ptm_sites(
 
     // Case B: Ambiguous positional isomers (`m_cand > k_mods`)
     let mut subsets: Vec<Vec<usize>> = Vec::new();
-    if binom_capped(m_cand, k_mods, MAX_EXACT_COMBINATIONS) <= MAX_EXACT_COMBINATIONS {
+    let is_exact_enumeration =
+        binom_capped(m_cand, k_mods, MAX_EXACT_COMBINATIONS) <= MAX_EXACT_COMBINATIONS;
+    if is_exact_enumeration {
         // Exact combinatorial enumeration of all `C(m_cand, k_mods)` subsets
         let mut comb: Vec<usize> = (0..k_mods).collect();
         loop {
@@ -361,23 +417,51 @@ pub fn localize_entry_ptm_sites(
         .iter()
         .map(|&s| 10.0_f64.powf((s - max_score) / 10.0))
         .collect();
-    let total_weight: f64 = weights.iter().sum();
+    let visited_weight: f64 = weights.iter().sum();
+
+    // When `C(m_cand, k_mods) > MAX_EXACT_COMBINATIONS`, account for the `N_unvisited` unenumerated
+    // subsets via exact combinatorial complement counts `C(m_cand - 1, k_mods - 1) - visited_with`
+    // weighted by the mean 1-swap boundary weight, preventing center-neighborhood Class I inflation.
+    let (total_combs, combs_with_each, unvisited_unit_w) = if is_exact_enumeration {
+        (0.0, 0.0, 0.0)
+    } else {
+        let tc = binom_f64(m_cand, k_mods);
+        let cw = binom_f64(m_cand - 1, k_mods - 1);
+        let uw = if weights.len() > 1 {
+            weights[1..].iter().sum::<f64>() / ((weights.len() - 1) as f64)
+        } else {
+            1.0
+        };
+        (tc, cw, uw)
+    };
+    let unvisited_total_cnt = if is_exact_enumeration {
+        0.0
+    } else {
+        (total_combs - (subsets.len() as f64)).max(0.0)
+    };
+    let total_weight = visited_weight + unvisited_total_cnt * unvisited_unit_w;
 
     let mut site_probs = Vec::with_capacity(m_cand);
     for (c_idx, &res_pos) in cand_positions.iter().enumerate() {
         let mut w_with = 0.0_f64;
+        let mut visited_with_cnt = 0_usize;
         let mut best_with = f64::NEG_INFINITY;
         let mut best_without = f64::NEG_INFINITY;
 
         for (sub, (&s, &w)) in subsets.iter().zip(scores.iter().zip(weights.iter())) {
             if sub.binary_search(&c_idx).is_ok() {
                 w_with += w;
+                visited_with_cnt += 1;
                 if s > best_with {
                     best_with = s;
                 }
             } else if s > best_without {
                 best_without = s;
             }
+        }
+        if !is_exact_enumeration {
+            let unvisited_with_cnt = (combs_with_each - (visited_with_cnt as f64)).max(0.0);
+            w_with += unvisited_with_cnt * unvisited_unit_w;
         }
 
         let prob = if total_weight > 0.0 {
@@ -588,5 +672,139 @@ mod tests {
             .expect("K5");
         assert!(p_k5.prob > 0.99 && p_k1.prob < 0.01);
         assert_eq!(loc.probabilities_seq, "AKAEAK(1)PR");
+    }
+
+    #[test]
+    fn c3a_792_combinations_12_sites_5_mods_uniform_scores_yield_exact_5_over_12_not_false_class_i()
+    {
+        // 12 Lysines + C-term R, carrying 5 Acetyl (K) modifications: C(12, 5) = 792 (> old 256 cap).
+        // With only the shared y_1(R) peak matched identically by all 792 isomers, every site MUST
+        // receive exact uniform marginal probability 5/12 = 0.416667 (< 0.75, NEVER 29/36 = 0.8056!).
+        let fasta = ">sp|P00099|POLY_K\nMKAKAKAKAKAKAKAKAKAKAKAKR\n";
+        let arena = ProteinArena::from_fasta_str(fasta, None, false, None).expect("arena");
+        let reg = ModificationRegistry::builtin_defaults();
+        let kac = reg.get_by_title("Acetyl (K)").expect("kac").clone();
+        let params = DigestAndModParams {
+            max_missed_cleavages: 12,
+            max_n_mods: 5,
+            variable_mods: vec![kac.clone()],
+            ..DigestAndModParams::default()
+        };
+        let db = DatabaseIndex::build(&arena, &params);
+        let entry = db
+            .entries
+            .iter()
+            .find(|e| {
+                db.peptide_sequence(&arena, e.peptide_id) == b"KAKAKAKAKAKAKAKAKAKAKAKR"
+                    && e.mod_len == 5
+            })
+            .expect("12-K 5-Acetyl entry");
+
+        // Shared y_1(R) = 175.118952 Da matches all 792 isomers with identical score
+        let spec = PreparedMs2Spectrum {
+            scan_number: ScanNumber(792),
+            rt_min: 10.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            precursor_mz: (entry.neutral_mass + 3.0 * MASS_PROTON) / 3.0,
+            precursor_charge: 3,
+            precursor_neutral_mass: entry.neutral_mass,
+            precursor_intensity: 1e6,
+            inv_k0: None,
+            mzs: vec![175.118_952],
+            intensities: vec![50_000.0],
+            topx_ranks: vec![0],
+        };
+        let ms2_params = MsmsAnalyzerParams::default_ftms();
+        let loc = localize_entry_ptm_sites(
+            &db,
+            &arena,
+            &params,
+            &reg,
+            entry,
+            &kac,
+            &spec,
+            &ms2_params,
+            true,
+        )
+        .expect("loc");
+        assert_eq!(loc.site_probs.len(), 12);
+        let expected = 5.0 / 12.0;
+        for sp in &loc.site_probs {
+            assert!(
+                (sp.prob - expected).abs() < 1e-6,
+                "expected uniform 5/12 = {expected:.6} (not Class I >=0.75), got {:.6} at pos {}",
+                sp.prob,
+                sp.residue_offset
+            );
+        }
+    }
+
+    #[test]
+    fn c3b_mixed_ptms_on_two_lysines_jointly_swap_to_0_5_marginal_probabilities() {
+        // AK(Acetyl)AK(Lactyl)PR vs AK(Lactyl)AK(Acetyl)PR with only shared y_2(PR) peak matched:
+        // Acetyl (K) must be able to swap positions with Lactyl (K), giving 0.5 / 0.5 (NOT 1.0!).
+        let fasta = ">sp|P00100|MIXED_K\nMAKAKPR\n";
+        let arena = ProteinArena::from_fasta_str(fasta, None, false, None).expect("arena");
+        let reg = ModificationRegistry::builtin_defaults();
+        let kac = reg.get_by_title("Acetyl (K)").expect("kac").clone();
+        let kla = reg.get_by_title("Lactyl (K)").expect("kla").clone();
+        let params = DigestAndModParams {
+            max_missed_cleavages: 3,
+            min_peptide_len: 6,
+            max_n_mods: 2,
+            variable_mods: vec![kac.clone(), kla.clone()],
+            ..DigestAndModParams::default()
+        };
+        let db = DatabaseIndex::build(&arena, &params);
+        let entry = db
+            .entries
+            .iter()
+            .find(|e| {
+                if db.peptide_sequence(&arena, e.peptide_id) != b"AKAKPR" || e.mod_len != 2 {
+                    return false;
+                }
+                let mods = db.entry_mods(e);
+                mods.iter().any(|m| m.mod_id == kac.id) && mods.iter().any(|m| m.mod_id == kla.id)
+            })
+            .expect("mixed Kac+Kla AKAKPR entry");
+
+        // Shared y_1(R) = 175.118952 Da does not distinguish K1 vs K3
+        let spec = PreparedMs2Spectrum {
+            scan_number: ScanNumber(100),
+            rt_min: 10.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            precursor_mz: (entry.neutral_mass + 2.0 * MASS_PROTON) / 2.0,
+            precursor_charge: 2,
+            precursor_neutral_mass: entry.neutral_mass,
+            precursor_intensity: 1e6,
+            inv_k0: None,
+            mzs: vec![175.118_952],
+            intensities: vec![50_000.0],
+            topx_ranks: vec![0],
+        };
+        let ms2_params = MsmsAnalyzerParams::default_ftms();
+        let loc = localize_entry_ptm_sites(
+            &db,
+            &arena,
+            &params,
+            &reg,
+            entry,
+            &kac,
+            &spec,
+            &ms2_params,
+            true,
+        )
+        .expect("mixed loc");
+        assert_eq!(loc.site_probs.len(), 2);
+        for sp in &loc.site_probs {
+            assert!(
+                (sp.prob - 0.5).abs() < 1e-6,
+                "mixed PTM swap must give 0.5 marginal prob, got {} at pos {}",
+                sp.prob,
+                sp.residue_offset
+            );
+        }
     }
 }

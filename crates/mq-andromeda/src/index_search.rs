@@ -334,12 +334,13 @@ pub fn search_spectra_indexed(
             // Build flat candidate theoretical-ion pool + CSR inverted index over primary ions
             let mut ion_mzs_pool: Vec<f64> = Vec::with_capacity(n_cands * 28);
             let mut dep_pool: Vec<i16> = Vec::with_capacity(n_cands * 28);
-            let mut cand_ion_slices: Vec<(u32, u16)> = Vec::with_capacity(n_cands);
+            let mut cand_ion_slices: Vec<(usize, usize)> = Vec::with_capacity(n_cands);
             let mut bin_pairs: Vec<(u32, u32)> = Vec::with_capacity(n_cands * 16);
             let mut max_bin = 0_usize;
 
             let mut mod_state = ResolvedModState::default();
             let mut ions = TheoreticalIons::default();
+            let mut cand_bins: Vec<u32> = Vec::with_capacity(64);
 
             for (local_idx, entry) in db.entries[entry_lo..entry_hi].iter().enumerate() {
                 let seq = db.peptide_sequence(arena, entry.peptide_id);
@@ -354,23 +355,26 @@ pub fn search_spectra_indexed(
                     cfg,
                     &mut ions,
                 );
-                let start = ion_mzs_pool.len() as u32;
-                let count = ions.mzs.len().min(u16::MAX as usize) as u16;
-                ion_mzs_pool.extend_from_slice(&ions.mzs[..count as usize]);
-                dep_pool.extend_from_slice(&ions.dependent_parent[..count as usize]);
+                let start = ion_mzs_pool.len();
+                let count = ions.mzs.len();
+                ion_mzs_pool.extend_from_slice(&ions.mzs);
+                dep_pool.extend_from_slice(&ions.dependent_parent);
                 cand_ion_slices.push((start, count));
 
-                for (&mz, &dep) in ions.mzs[..count as usize]
-                    .iter()
-                    .zip(ions.dependent_parent[..count as usize].iter())
-                {
+                cand_bins.clear();
+                for (&mz, &dep) in ions.mzs.iter().zip(ions.dependent_parent.iter()) {
                     if dep < 0 {
                         let b_usize = quantize_mz_bin(mz);
                         if b_usize > max_bin {
                             max_bin = b_usize;
                         }
-                        bin_pairs.push((b_usize as u32, local_idx as u32));
+                        cand_bins.push(b_usize as u32);
                     }
+                }
+                cand_bins.sort_unstable();
+                cand_bins.dedup();
+                for &b_u32 in &cand_bins {
+                    bin_pairs.push((b_u32, local_idx as u32));
                 }
             }
 
@@ -390,6 +394,8 @@ pub fn search_spectra_indexed(
                 postings[pos] = cand_local;
                 write_heads[b as usize] += 1;
             }
+            drop(bin_pairs);
+            drop(write_heads);
 
             // Probe each spectrum in the slab and score exact flagged candidates
             let mut seen_epoch = vec![0_u32; n_cands];
@@ -435,9 +441,8 @@ pub fn search_spectra_indexed(
                 let mut tracker = TopTwoTracker::default();
                 for &cand_local in &flagged {
                     let c_idx = cand_local as usize;
-                    let (ion_start, ion_len) = cand_ion_slices[c_idx];
-                    let s = ion_start as usize;
-                    let e = s + (ion_len as usize);
+                    let (s, ion_len) = cand_ion_slices[c_idx];
+                    let e = s + ion_len;
                     let (score, matched) = score_ions_against_spectrum(
                         &ion_mzs_pool[s..e],
                         &dep_pool[s..e],

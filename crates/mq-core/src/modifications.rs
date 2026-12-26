@@ -537,9 +537,16 @@ impl ModificationRegistry {
         }
     }
 
-    /// Parses an official MaxQuant `modifications.xml` payload and merges/overrides
-    /// all `<modification>` entries into this registry, returning the number of XML entries loaded.
+    /// Parses an official MaxQuant `modifications.xml` payload atomically and merges/overrides
+    /// all `<modification>` entries into this registry, rolling back completely on any XML/formula error.
     pub fn load_and_merge_xml(&mut self, xml_str: &str) -> Result<usize, CoreError> {
+        let mut staged = self.clone();
+        let count = staged.load_and_merge_xml_in_place(xml_str)?;
+        *self = staged;
+        Ok(count)
+    }
+
+    fn load_and_merge_xml_in_place(&mut self, xml_str: &str) -> Result<usize, CoreError> {
         let xml_clean = xml_str.trim_start_matches('\u{feff}');
         let mut reader = Reader::from_str(xml_clean);
 
@@ -921,5 +928,29 @@ mod tests {
         assert_eq!(acetyl.id, acetyl_orig_id);
         assert_eq!(acetyl.diagnostic_ions.len(), 1);
         assert!((acetyl.diagnostic_ions[0] - 127.099714).abs() < 1e-5);
+    }
+
+    #[test]
+    fn m6_load_and_merge_xml_is_atomic_on_malformed_xml() {
+        let bad_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<modifications>
+   <modification title="AtomicFirst (K)" composition="H(2) C(2) O">
+      <position>anywhere</position>
+      <modification_site site="K" />
+   </modification>
+   <modification title="BrokenSecond (K)" composition="INVALID_ELEMENT_XYZ(99)">
+      <position>anywhere</position>
+      <modification_site site="K" />
+   </modification>
+</modifications>"#;
+        let mut reg = ModificationRegistry::builtin_defaults();
+        let orig_len = reg.len();
+        assert!(reg.load_and_merge_xml(bad_xml).is_err());
+        assert_eq!(
+            reg.len(),
+            orig_len,
+            "failed XML merge must roll back completely"
+        );
+        assert!(reg.get_by_title("AtomicFirst (K)").is_none());
     }
 }

@@ -649,3 +649,211 @@ MARTKQTARKSTGGKAPRKQLATKAARKSAPATGGVKKPHRYRPGTVALREIRRYQKSTELLIRKLPFQRLVREIAQDFK
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn c4_c6_c7_pipeline_rejects_unsupported_modes_dedups_ms1_feature_intensity_and_aligns_table_foreign_keys(
+) {
+    use base64::Engine;
+    use mq_core::chem::ISOTOPE_DIFF;
+
+    let dir = std::env::temp_dir().join("mq_cli_c4_c6_c7_audit_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let enc_f64 = |vals: &[f64]| -> String {
+        let mut bytes = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    };
+    let fasta_path = dir.join("fk.fasta");
+    // Put 5 dummy proteins ahead of target so winning peptide has sparse internal PeptideId > 0 and mod_peptide_idx > 0!
+    let fasta = ">sp|P00001|D1\nMDDDDDDDRDDDDDDDR\n\
+                 >sp|P00002|D2\nMEEEEEEEREEEEEEER\n\
+                 >sp|P00003|D3\nMFFFFFFFRFFFFFFFR\n\
+                 >sp|P00004|TARGET_HUMAN Target GN=TGT1\nMGVLKVFLENVIRR\n";
+    fs::write(&fasta_path, fasta).expect("write fasta");
+
+    let arena = ProteinArena::from_fasta_str(fasta, None, false, Some(b"KR")).expect("arena");
+    let reg = ModificationRegistry::builtin_defaults();
+    let kac = reg.get_by_title("Acetyl (K)").expect("kac").clone();
+    let params = DigestAndModParams {
+        max_missed_cleavages: 2,
+        max_n_mods: 2,
+        variable_mods: vec![kac],
+        ..DigestAndModParams::default()
+    };
+    let db = DatabaseIndex::build(&arena, &params);
+    let entry = db
+        .entries
+        .iter()
+        .find(|e| db.peptide_sequence(&arena, e.peptide_id) == b"GVLKVFLENVIR" && e.mod_len == 1)
+        .expect("GVLK(ac)VFLENVIR");
+    assert!(entry.peptide_id.0 > 0, "sparse internal PeptideId > 0");
+
+    let mut mod_state = ResolvedModState::default();
+    resolve_entry_mod_state_into(&db, &arena, &params, &reg, entry, &mut mod_state);
+    let ions = generate_theoretical_ions(
+        b"GVLKVFLENVIR",
+        &mod_state.res_deltas,
+        mod_state.nterm_delta,
+        mod_state.cterm_delta,
+        &mod_state.dep_losses,
+        FragmentGenConfig {
+            water_loss: false,
+            ammonia_loss: false,
+            dependent_losses: false,
+            use_a2_instead_of_b1: true,
+            ..FragmentGenConfig::default()
+        },
+    );
+    let mut frag_mzs = ions.mzs;
+    frag_mzs.sort_by(f64::total_cmp);
+    frag_mzs.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+    let frag_ints = vec![60_000.0_f64; frag_mzs.len()];
+
+    // Build ONE 3D MS1 feature across 2 MS1 scans (total feature intensity_sum = 1,000,000 + 500,000 + 1,000,000 + 500,000 = 3,000,000),
+    // triggered TWICE by 2 consecutive MS2 scans (scan 2 and scan 3), plus 1 unidentifiable MS2 scan (scan 5 -> 3 MS2 submitted, 2 identified)!
+    let m0 = neutral_mass_to_mz(entry.neutral_mass, 2);
+    let step = ISOTOPE_DIFF / 2.0;
+    let ms1_mzs = vec![m0, m0 + step];
+    let ms1_ints = vec![1_000_000.0_f64, 500_000.0];
+
+    let mut spectra_xml = String::new();
+    // Scan 1: MS1 at 600s
+    spectra_xml.push_str(&format!(
+        r#"<spectrum index="0" id="scan=1" defaultArrayLength="2"><cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/><cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/><scanList count="1"><scan><cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="600" unitName="second"/></scan></scanList><binaryDataArrayList count="2"><binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/><binary>{}</binary></binaryDataArray><binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/><binary>{}</binary></binaryDataArray></binaryDataArrayList></spectrum>"#,
+        enc_f64(&ms1_mzs), enc_f64(&ms1_ints)
+    ));
+    // Scan 2 & Scan 3: TWO repeated MS2 scans sampling the SAME 3D MS1 feature!
+    for (idx, sc, rt) in [(1, 2, 601), (2, 3, 602)] {
+        spectra_xml.push_str(&format!(
+            r#"<spectrum index="{idx}" id="scan={sc}" defaultArrayLength="{}"><cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/><cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/><scanList count="1"><scan><cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="{rt}" unitName="second"/></scan></scanList><precursorList count="1"><precursor><selectedIonList count="1"><selectedIon><cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{m0:.6}"/><cvParam cvRef="MS" accession="MS:1000041" name="charge state" value="2"/><cvParam cvRef="MS" accession="MS:1000042" name="peak intensity" value="1000000"/></selectedIon></selectedIonList></precursor></precursorList><binaryDataArrayList count="2"><binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/><binary>{}</binary></binaryDataArray><binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/><binary>{}</binary></binaryDataArray></binaryDataArrayList></spectrum>"#,
+            frag_mzs.len(), enc_f64(&frag_mzs), enc_f64(&frag_ints)
+        ));
+    }
+    // Scan 4: MS1 at 605s closing the 2-scan 3D MS1 feature (sum = 3,000,000)
+    spectra_xml.push_str(&format!(
+        r#"<spectrum index="3" id="scan=4" defaultArrayLength="2"><cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/><cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/><scanList count="1"><scan><cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="605" unitName="second"/></scan></scanList><binaryDataArrayList count="2"><binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/><binary>{}</binary></binaryDataArray><binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/><binary>{}</binary></binaryDataArray></binaryDataArrayList></spectrum>"#,
+        enc_f64(&ms1_mzs), enc_f64(&ms1_ints)
+    ));
+    // Scan 5: Unidentifiable polymer MS2 scan at m/z 999.99 -> Submitted = 3, Identified = 2!
+    spectra_xml.push_str(&format!(
+        r#"<spectrum index="4" id="scan=5" defaultArrayLength="1"><cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/><cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/><scanList count="1"><scan><cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="610" unitName="second"/></scan></scanList><precursorList count="1"><precursor><selectedIonList count="1"><selectedIon><cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="999.990000"/><cvParam cvRef="MS" accession="MS:1000041" name="charge state" value="2"/></selectedIon></selectedIonList></precursor></precursorList><binaryDataArrayList count="2"><binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/><binary>{}</binary></binaryDataArray><binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/><binary>{}</binary></binaryDataArray></binaryDataArrayList></spectrum>"#,
+        enc_f64(&[222.22]), enc_f64(&[1000.0])
+    ));
+
+    let mzml_path = dir.join("fk_run.mzML");
+    fs::write(
+        &mzml_path,
+        format!(r#"<?xml version="1.0" encoding="utf-8"?><mzML><run id="fk_run"><spectrumList count="5">{spectra_xml}</spectrumList></run></mzML>"#),
+    ).expect("write mzml");
+
+    // 1. C4: Multi-parameterGroup and Reporter MS3 without MS3 scans and SILAC multiplicity=2 MUST fail explicitly!
+    let bad_ms3_mqpar = dir.join("bad_ms3.xml");
+    fs::write(
+        &bad_ms3_mqpar,
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><MaxQuantParams><fastaFiles><FastaFileInfo><fastaFilePath>{}</fastaFilePath></FastaFileInfo></fastaFiles><filePaths><string>{}</string></filePaths><parameterGroups><parameterGroup><lcmsRunType>Reporter MS3</lcmsRunType><isobaricLabels><IsobaricLabelInfo><internalLabel>TMT6plex-Lys126</internalLabel><terminalLabel>TMT6plex-Nter126</terminalLabel></IsobaricLabelInfo></isobaricLabels></parameterGroup></parameterGroups></MaxQuantParams>"#,
+            fasta_path.display(), mzml_path.display()
+        ),
+    ).expect("write bad ms3");
+    assert!(
+        execute_pipeline(&RunOptions { mqpar_path: bad_ms3_mqpar, ..RunOptions::default() }).is_err(),
+        "C4: Reporter MS3 on MS2-only run must fail explicitly instead of silently extracting MS2 peaks"
+    );
+
+    let bad_silac_mqpar = dir.join("bad_silac.xml");
+    fs::write(
+        &bad_silac_mqpar,
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><MaxQuantParams><fastaFiles><FastaFileInfo><fastaFilePath>{}</fastaFilePath></FastaFileInfo></fastaFiles><filePaths><string>{}</string></filePaths><parameterGroups><parameterGroup><multiplicity>2</multiplicity><labelMods><string></string><string>Arg10;Lys8</string></labelMods></parameterGroup></parameterGroups></MaxQuantParams>"#,
+            fasta_path.display(), mzml_path.display()
+        ),
+    ).expect("write bad silac");
+    assert!(
+        execute_pipeline(&RunOptions {
+            mqpar_path: bad_silac_mqpar,
+            ..RunOptions::default()
+        })
+        .is_err(),
+        "C4: SILAC multiplicity>1 must fail explicitly instead of silently running multiplicity=1"
+    );
+
+    // 2. C6 & C7: Valid run checking MS1 feature deduplication, cross-table foreign keys, and summary.txt counts
+    let ok_mqpar = dir.join("ok.xml");
+    fs::write(
+        &ok_mqpar,
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><MaxQuantParams><fastaFiles><FastaFileInfo><fastaFilePath>{}</fastaFilePath></FastaFileInfo></fastaFiles><filePaths><string>{}</string></filePaths><experiments><string>FKExp</string></experiments><includeContaminants>False</includeContaminants><parameterGroups><parameterGroup><variableModifications><string>Acetyl (K)</string></variableModifications></parameterGroup></parameterGroups></MaxQuantParams>"#,
+            fasta_path.display(), mzml_path.display()
+        ),
+    ).expect("write ok mqpar");
+    let summary = execute_pipeline(&RunOptions {
+        mqpar_path: ok_mqpar,
+        threads_override: Some(2),
+        ..RunOptions::default()
+    })
+    .expect("ok pipeline");
+
+    let txt_dir = summary.combined_dir.join("txt");
+    let pep_tsv = fs::read_to_string(txt_dir.join("peptides.txt")).expect("peptides.txt");
+    let pep_lines: Vec<&str> = pep_tsv.lines().collect();
+    assert_eq!(pep_lines.len(), 2);
+    let pep_cols: Vec<&str> = pep_lines[1].split('\t').collect();
+    // C6: Intensity must be 3000000 (1x feature), NOT 6000000 (2x double-counted)!
+    assert_eq!(
+        pep_cols[8], "3000000",
+        "C6: peptides.txt must not double-count MS1 feature across 2 PSMs: got {}",
+        pep_cols[8]
+    );
+    assert_eq!(pep_cols[11], "0", "peptides.txt export id must be 0");
+
+    let sites_tsv = fs::read_to_string(txt_dir.join("Acetyl (K)Sites.txt")).expect("sites.txt");
+    let site_lines: Vec<&str> = sites_tsv.lines().collect();
+    assert_eq!(site_lines.len(), 2);
+    let hdr_cols: Vec<&str> = site_lines[0].split('\t').collect();
+    let row_cols: Vec<&str> = site_lines[1].split('\t').collect();
+    let idx_int = hdr_cols
+        .iter()
+        .position(|&h| h == "Intensity")
+        .expect("Intensity col");
+    let idx_pepid = hdr_cols
+        .iter()
+        .position(|&h| h == "Peptide IDs")
+        .expect("Peptide IDs col");
+    let idx_mpepid = hdr_cols
+        .iter()
+        .position(|&h| h == "Mod. peptide IDs")
+        .expect("Mod. peptide IDs col");
+    assert_eq!(
+        row_cols[idx_int], "3000000",
+        "C6: Sites.txt must not double-count MS1 feature across 2 PSMs"
+    );
+    assert_eq!(
+        row_cols[idx_pepid], "0",
+        "C7: Sites.txt Peptide IDs must match peptides.txt export id 0, got {}",
+        row_cols[idx_pepid]
+    );
+    assert_eq!(row_cols[idx_mpepid], "0", "C7: Sites.txt Mod. peptide IDs must match modificationSpecificPeptides.txt export id 0, got {}", row_cols[idx_mpepid]);
+
+    let sum_tsv = fs::read_to_string(txt_dir.join("summary.txt")).expect("summary.txt");
+    let sum_cols: Vec<&str> = sum_tsv
+        .lines()
+        .nth(1)
+        .expect("sum row")
+        .split('\t')
+        .collect();
+    assert_eq!(
+        sum_cols[2], "3",
+        "C7: summary.txt MS/MS Submitted must be 3, got {}",
+        sum_cols[2]
+    );
+    assert_eq!(
+        sum_cols[3], "2",
+        "C7: summary.txt MS/MS Identified must be 2, got {}",
+        sum_cols[3]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
