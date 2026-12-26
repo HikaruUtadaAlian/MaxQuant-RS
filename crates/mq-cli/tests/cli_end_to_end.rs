@@ -375,3 +375,277 @@ MARTKQTARKSTGGKAPRKQLATKAARKSAPATGGVKKPHRYRPGTVALREIRRYQKSTELLIRKLPFQRLVREIAQDFK
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn end_to_end_pipeline_rescues_second_peptide_when_primary_unidentified_and_unknown_charge_z3() {
+    use base64::Engine;
+    use mq_core::chem::ISOTOPE_DIFF;
+
+    let dir = std::env::temp_dir().join("mq_cli_e2e_secpep_z3_rescue");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let fasta_content = "\
+>sp|P62805|H4_HUMAN Histone H4 OS=Homo sapiens GN=H4C1\n\
+MSGRGKGGKGLGKGGAKRHRKVLRDNIQGITKPAIRRLARRGGVKRISGLIYEETRGVLKVFLENVIRDAVTYTEHAKRKTVTAMDVVYALKRQGRTLYGFGG\n\
+>sp|P68431|H31_HUMAN Histone H3.1 OS=Homo sapiens GN=H3C1\n\
+MARTKQTARKSTGGKAPRKQLATKAARKSAPATGGVKKPHRYRPGTVALREIRRYQKSTELLIRKLPFQRLVREIAQDFKTDLRFQSSAVMALQEACEAYLVGLFEDTNLCAIHAKRVTIMPKDIQLARRIRGERA\n";
+    let fasta_path = dir.join("rescue.fasta");
+    fs::write(&fasta_path, fasta_content).expect("write fasta");
+
+    let arena =
+        ProteinArena::from_fasta_str(fasta_content, None, false, Some(b"KR")).expect("arena");
+    let reg = ModificationRegistry::builtin_defaults();
+    let kac = reg.get_by_title("Acetyl (K)").expect("kac").clone();
+    let params = DigestAndModParams {
+        max_missed_cleavages: 2,
+        min_peptide_len: 7,
+        variable_mods: vec![kac.clone()],
+        ..DigestAndModParams::default()
+    };
+    let db = DatabaseIndex::build(&arena, &params);
+
+    let enc_f64 = |vals: &[f64]| -> String {
+        let mut bytes = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    };
+
+    // Target 1 (Second-Peptide rescue when primary is unidentified): GVLK(ac)VFLENVIR (z = 2)
+    let gvlk_entry = db
+        .entries
+        .iter()
+        .find(|e| db.peptide_sequence(&arena, e.peptide_id) == b"GVLKVFLENVIR" && e.mod_len == 1)
+        .expect("GVLK(ac)VFLENVIR");
+    let gvlk_mz = neutral_mass_to_mz(gvlk_entry.neutral_mass, 2);
+    // Unidentified non-peptide primary precursor 0.38 Th away inside ±0.7 Th isolation window!
+    let unid_primary_mz = gvlk_mz - 0.38;
+
+    // Target 2 (Unknown-charge z = 3 precursor with NO MS1 feature): KSTGGK(ac)APR (z = 3)
+    let kst_entry = db
+        .entries
+        .iter()
+        .find(|e| db.peptide_sequence(&arena, e.peptide_id) == b"KSTGGKAPR" && e.mod_len == 1)
+        .expect("KSTGGK(ac)APR");
+    let kst_z3_mz = neutral_mass_to_mz(kst_entry.neutral_mass, 3);
+
+    let mut mod_state = ResolvedModState::default();
+    let mut spectra_xml = String::new();
+    let mut spec_idx = 0_usize;
+
+    // Emit 3 MS1 scans around RT 600..610s containing ONLY the 3D MS1 isotope envelope for GVLK(ac)VFLENVIR (z = 2)
+    for k in 0..3_usize {
+        let rt_sec = 600.0 + (k as f64) * 5.0;
+        let step = ISOTOPE_DIFF / 2.0;
+        let mzs = vec![gvlk_mz, gvlk_mz + step, gvlk_mz + 2.0 * step];
+        let ints = vec![500_000.0, 380_000.0, 140_000.0];
+        let scan_no = spec_idx + 1;
+        spectra_xml.push_str(&format!(
+            r#"<spectrum index="{spec_idx}" id="scan={scan_no}" defaultArrayLength="3">
+  <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/>
+  <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/>
+  <cvParam cvRef="MS" accession="MS:1000512" name="filter string" value="FTMS + p NSI Full ms [300.00-1800.00]"/>
+  <scanList count="1"><scan><cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="{rt_sec}" unitName="second"/></scan></scanList>
+  <binaryDataArrayList count="2">
+    <binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/><binary>{}</binary></binaryDataArray>
+    <binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/><binary>{}</binary></binaryDataArray>
+  </binaryDataArrayList>
+</spectrum>"#,
+            enc_f64(&mzs),
+            enc_f64(&ints)
+        ));
+        spec_idx += 1;
+    }
+
+    // Add 15 normal unmodified z=2 MS2 scans so recalibration & FDR have a realistic forward population
+    let mut added_unmod = 0_usize;
+    for entry in &db.entries {
+        let Some(upep) = db.peptide(entry.peptide_id) else {
+            continue;
+        };
+        if upep.is_decoy(&arena) || entry.mod_len != 0 || added_unmod >= 15 {
+            continue;
+        }
+        added_unmod += 1;
+        resolve_entry_mod_state_into(&db, &arena, &params, &reg, entry, &mut mod_state);
+        let ions = generate_theoretical_ions(
+            upep.sequence(&arena),
+            &mod_state.res_deltas,
+            mod_state.nterm_delta,
+            mod_state.cterm_delta,
+            &mod_state.dep_losses,
+            FragmentGenConfig {
+                water_loss: false,
+                ammonia_loss: false,
+                dependent_losses: false,
+                ..FragmentGenConfig::default()
+            },
+        );
+        let mut mzs = ions.mzs;
+        mzs.sort_by(f64::total_cmp);
+        mzs.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+        let ints = vec![60_000.0; mzs.len()];
+        let pmz = neutral_mass_to_mz(entry.neutral_mass, 2);
+        let scan_no = spec_idx + 1;
+        spectra_xml.push_str(&format!(
+            r#"<spectrum index="{spec_idx}" id="scan={scan_no}" defaultArrayLength="{}">
+  <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/>
+  <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/>
+  <cvParam cvRef="MS" accession="MS:1000512" name="filter string" value="FTMS + c NSI d Full ms2 {pmz:.4}@hcd30.00"/>
+  <scanList count="1"><scan><cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="605.0" unitName="second"/></scan></scanList>
+  <precursorList count="1"><precursor><selectedIonList count="1"><selectedIon>
+    <cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{pmz:.6}"/>
+    <cvParam cvRef="MS" accession="MS:1000041" name="charge state" value="2"/>
+  </selectedIon></selectedIonList></precursor></precursorList>
+  <binaryDataArrayList count="2">
+    <binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/><binary>{}</binary></binaryDataArray>
+    <binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/><binary>{}</binary></binaryDataArray>
+  </binaryDataArrayList>
+</spectrum>"#,
+            mzs.len(),
+            enc_f64(&mzs),
+            enc_f64(&ints)
+        ));
+        spec_idx += 1;
+    }
+
+    // Special MS2 #1: Primary precursor is unidentified (`unid_primary_mz`), co-isolated with 3D feature `gvlk_mz`!
+    resolve_entry_mod_state_into(&db, &arena, &params, &reg, gvlk_entry, &mut mod_state);
+    let mut gvlk_mzs = generate_theoretical_ions(
+        db.peptide_sequence(&arena, gvlk_entry.peptide_id),
+        &mod_state.res_deltas,
+        mod_state.nterm_delta,
+        mod_state.cterm_delta,
+        &mod_state.dep_losses,
+        FragmentGenConfig {
+            water_loss: false,
+            ammonia_loss: false,
+            dependent_losses: false,
+            ..FragmentGenConfig::default()
+        },
+    )
+    .mzs;
+    gvlk_mzs.sort_by(f64::total_cmp);
+    gvlk_mzs.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+    let gvlk_ints = vec![75_000.0; gvlk_mzs.len()];
+    let scan_sp = spec_idx + 1;
+    spectra_xml.push_str(&format!(
+        r#"<spectrum index="{spec_idx}" id="scan={scan_sp}" defaultArrayLength="{}">
+  <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/>
+  <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/>
+  <cvParam cvRef="MS" accession="MS:1000512" name="filter string" value="FTMS + c NSI d Full ms2 {unid_primary_mz:.4}@hcd30.00"/>
+  <scanList count="1"><scan><cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="605.0" unitName="second"/></scan></scanList>
+  <precursorList count="1"><precursor><selectedIonList count="1"><selectedIon>
+    <cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{unid_primary_mz:.6}"/>
+    <cvParam cvRef="MS" accession="MS:1000041" name="charge state" value="2"/>
+  </selectedIon></selectedIonList></precursor></precursorList>
+  <binaryDataArrayList count="2">
+    <binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/><binary>{}</binary></binaryDataArray>
+    <binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/><binary>{}</binary></binaryDataArray>
+  </binaryDataArrayList>
+</spectrum>"#,
+        gvlk_mzs.len(),
+        enc_f64(&gvlk_mzs),
+        enc_f64(&gvlk_ints)
+    ));
+    spec_idx += 1;
+
+    // Special MS2 #2: Unknown charge (NO MS:1000041 charge state!) and NO 3D MS1 feature, true charge is z = 3!
+    resolve_entry_mod_state_into(&db, &arena, &params, &reg, kst_entry, &mut mod_state);
+    let mut kst_mzs = generate_theoretical_ions(
+        db.peptide_sequence(&arena, kst_entry.peptide_id),
+        &mod_state.res_deltas,
+        mod_state.nterm_delta,
+        mod_state.cterm_delta,
+        &mod_state.dep_losses,
+        FragmentGenConfig {
+            water_loss: false,
+            ammonia_loss: false,
+            dependent_losses: false,
+            ..FragmentGenConfig::default()
+        },
+    )
+    .mzs;
+    kst_mzs.sort_by(f64::total_cmp);
+    kst_mzs.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+    let kst_ints = vec![75_000.0; kst_mzs.len()];
+    let scan_z3 = spec_idx + 1;
+    spectra_xml.push_str(&format!(
+        r#"<spectrum index="{spec_idx}" id="scan={scan_z3}" defaultArrayLength="{}">
+  <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/>
+  <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/>
+  <cvParam cvRef="MS" accession="MS:1000512" name="filter string" value="FTMS + c NSI d Full ms2 {kst_z3_mz:.4}@hcd30.00"/>
+  <scanList count="1"><scan><cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="900.0" unitName="second"/></scan></scanList>
+  <precursorList count="1"><precursor><selectedIonList count="1"><selectedIon>
+    <cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{kst_z3_mz:.6}"/>
+  </selectedIon></selectedIonList></precursor></precursorList>
+  <binaryDataArrayList count="2">
+    <binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000514" name="m/z array"/><binary>{}</binary></binaryDataArray>
+    <binaryDataArray><cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/><cvParam cvRef="MS" accession="MS:1000576" name="no compression"/><cvParam cvRef="MS" accession="MS:1000515" name="intensity array"/><binary>{}</binary></binaryDataArray>
+  </binaryDataArrayList>
+</spectrum>"#,
+        kst_mzs.len(),
+        enc_f64(&kst_mzs),
+        enc_f64(&kst_ints)
+    ));
+    spec_idx += 1;
+
+    let mzml_path = dir.join("rescue.mzML");
+    fs::write(
+        &mzml_path,
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><mzML><run id="rescue"><spectrumList count="{spec_idx}">{spectra_xml}</spectrumList></run></mzML>"#
+        ),
+    )
+    .expect("write mzml");
+
+    let mqpar_path = dir.join("mqpar_rescue.xml");
+    fs::write(
+        &mqpar_path,
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<MaxQuantParams>
+   <fastaFiles><FastaFileInfo><fastaFilePath>{}</fastaFilePath><identifierParseRule>&gt;([^\s]*)</identifierParseRule><descriptionParseRule>&gt;(.*)</descriptionParseRule></FastaFileInfo></fastaFiles>
+   <filePaths><string>{}</string></filePaths>
+   <experiments><string>RescueExp</string></experiments>
+   <paramGroupIndices><int>0</int></paramGroupIndices>
+   <minPepLen>7</minPepLen>
+   <peptideFdr>0.01</peptideFdr><proteinFdr>0.01</proteinFdr><siteFdr>0.01</siteFdr>
+   <minScoreModifiedPeptides>40</minScoreModifiedPeptides><minDeltaScoreModifiedPeptides>6</minDeltaScoreModifiedPeptides>
+   <includeContaminants>False</includeContaminants>
+   <secondPeptides>True</secondPeptides>
+   <parameterGroups><parameterGroup>
+      <enzymes><string>Trypsin/P</string></enzymes>
+      <maxMissedCleavages>2</maxMissedCleavages><maxNmods>3</maxNmods>
+      <variableModifications><string>Acetyl (K)</string></variableModifications>
+      <lcmsRunType>Standard</lcmsRunType>
+   </parameterGroup></parameterGroups>
+</MaxQuantParams>"#,
+            fasta_path.display(),
+            mzml_path.display()
+        ),
+    )
+    .expect("write mqpar");
+
+    let summary = execute_pipeline(&RunOptions {
+        mqpar_path,
+        threads_override: Some(2),
+        ..RunOptions::default()
+    })
+    .expect("rescue pipeline");
+
+    let msms_tsv =
+        fs::read_to_string(summary.combined_dir.join("txt").join("msms.txt")).expect("read msms");
+    assert!(
+        msms_tsv.contains("GVLKVFLENVIR"),
+        "Second-Peptide search must rescue co-isolated GVLK(ac)VFLENVIR even when primary precursor was unidentified!"
+    );
+    assert!(
+        msms_tsv.contains("KSTGGKAPR"),
+        "Unknown-charge fallback must rescue z=3 KSTGGK(ac)APR when scan has no charge state and no 3D MS1 feature!"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

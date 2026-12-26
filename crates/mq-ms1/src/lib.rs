@@ -10,13 +10,13 @@ pub mod features3d;
 pub mod recal;
 
 pub use deisotope::{
-    collect_fitting_masses, deisotope_ms2_to_peaklist, find_first_fitting_mass,
-    prepare_ms2_spectra_parallel, prepared_ms2_from_apl, sulphur_shift_tolerance,
-    try_deisotope_ms2_to_peaklist, PreparedMs2Spectrum,
+    collect_fitting_masses, deisotope_ms2_excluding_reporters, deisotope_ms2_to_peaklist,
+    find_first_fitting_mass, prepare_ms2_spectra_parallel, prepared_ms2_from_apl,
+    sulphur_shift_tolerance, try_deisotope_ms2_to_peaklist, PreparedMs2Spectrum,
 };
 pub use error::Ms1Error;
 pub use features3d::{
     detect_ms1_features_3d, try_detect_ms1_features_3d, Ms1Feature, Ms1FeatureMap,
     PrecursorCandidate,
 };
-pub use recal::{CalPoint, MassRecalibrator};
+pub use recal::{adaptive_calibrated_ppm_cutoff, CalPoint, MassRecalibrator};

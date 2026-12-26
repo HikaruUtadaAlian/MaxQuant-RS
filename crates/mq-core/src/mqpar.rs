@@ -42,9 +42,19 @@ pub enum LcmsRunType {
 impl LcmsRunType {
     pub fn from_mq_str(raw: &str) -> Self {
         let s = raw.trim();
-        if s.eq_ignore_ascii_case("Reporter ion MS2") || s.eq_ignore_ascii_case("MS2") {
+        if s.eq_ignore_ascii_case("Reporter MS2")
+            || s.eq_ignore_ascii_case("Reporter ion MS2")
+            || s.eq_ignore_ascii_case("MS2")
+            || s.eq_ignore_ascii_case("R2")
+            || s == "1"
+        {
             Self::ReporterIonMs2
-        } else if s.eq_ignore_ascii_case("Reporter ion MS3") || s.eq_ignore_ascii_case("MS3") {
+        } else if s.eq_ignore_ascii_case("Reporter MS3")
+            || s.eq_ignore_ascii_case("Reporter ion MS3")
+            || s.eq_ignore_ascii_case("MS3")
+            || s.eq_ignore_ascii_case("R3")
+            || s == "2"
+        {
             Self::ReporterIonMs3
         } else {
             // Covers "Standard", "ST", "0", etc.
@@ -641,7 +651,10 @@ impl MqPar {
                             if let Ok(mn) = val.parse() {
                                 pg.max_n_mods = mn;
                             }
-                        } else if tag == "useVarModsFirstSearch" || tag == "firstSearchUseVarMods" {
+                        } else if tag == "useVarModsFirstSearch"
+                            || tag == "firstSearchUseVarMods"
+                            || tag == "useVariableModificationsFirstSearch"
+                        {
                             if let Some(b) = parse_bool(val) {
                                 pg.use_var_mods_first_search = b;
                             }
@@ -699,7 +712,7 @@ impl MqPar {
                             "descriptionParseRule" if !val.is_empty() => {
                                 legacy_desc_rule = Some(val.to_string());
                             }
-                            "minPepLen" => {
+                            "minPepLen" | "minPeptideLength" => {
                                 if let Ok(v) = val.parse() {
                                     mq.min_peptide_len = v;
                                 }
@@ -755,7 +768,7 @@ impl MqPar {
                             "specialAas" => {
                                 mq.special_aas = val.to_string();
                             }
-                            "secondPeptides" => {
+                            "secondPeptides" | "secondPeptide" => {
                                 if let Some(b) = parse_bool(val) {
                                     mq.second_peptides = b;
                                 }
@@ -1075,5 +1088,42 @@ mod tests {
         assert!((lookup_reporter_ion_mz("TMTpro-Lys135N").unwrap() - 135.151600).abs() < 1e-5);
         assert!((lookup_reporter_ion_mz("iTRAQ4plex-Lys114").unwrap() - 114.110680).abs() < 1e-5);
         assert!((lookup_reporter_ion_mz("iTRAQ8plex-Nter121").unwrap() - 121.121524).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parses_v275_reporter_ms2_and_xml_tag_aliases() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<MaxQuantParams>
+   <minPeptideLength>8</minPeptideLength>
+   <secondPeptide>False</secondPeptide>
+   <parameterGroups>
+      <parameterGroup>
+         <lcmsRunType>Reporter MS2</lcmsRunType>
+         <useVariableModificationsFirstSearch>True</useVariableModificationsFirstSearch>
+         <isobaricLabels>
+            <IsobaricLabelInfo>
+               <internalLabel>TMT6plex-Lys126</internalLabel>
+               <terminalLabel>TMT6plex-Nter126</terminalLabel>
+               <tmtLike>True</tmtLike>
+            </IsobaricLabelInfo>
+         </isobaricLabels>
+      </parameterGroup>
+      <parameterGroup>
+         <lcmsRunType>Reporter MS3</lcmsRunType>
+      </parameterGroup>
+   </parameterGroups>
+</MaxQuantParams>"#;
+        let mq = MqPar::from_xml_str(xml).unwrap();
+        assert_eq!(mq.min_peptide_len, 8);
+        assert!(!mq.second_peptides);
+        assert_eq!(
+            mq.parameter_groups[0].lcms_run_type,
+            LcmsRunType::ReporterIonMs2
+        );
+        assert!(mq.parameter_groups[0].use_var_mods_first_search);
+        assert_eq!(
+            mq.parameter_groups[1].lcms_run_type,
+            LcmsRunType::ReporterIonMs3
+        );
     }
 }

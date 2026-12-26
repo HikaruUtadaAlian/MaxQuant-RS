@@ -8,8 +8,8 @@ use rayon::prelude::*;
 
 use crate::binomial::score_ions_against_spectrum;
 use crate::fragments::{
-    generate_theoretical_ions_into, resolve_entry_mod_state_into, FragmentGenConfig,
-    ResolvedModState, TheoreticalIons,
+    generate_theoretical_ions_with_diagnostics_into, resolve_entry_mod_state_into,
+    FragmentGenConfig, ResolvedModState, TheoreticalIons,
 };
 
 const SLAB_WIDTH_DA: f64 = 250.0;
@@ -40,9 +40,25 @@ struct TopTwoTracker {
     second_score: f64,
 }
 
+#[inline]
+fn seqs_equal_il(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&x, &y)| x == y || ((x == b'I' || x == b'L') && (y == b'I' || y == b'L')))
+}
+
 impl TopTwoTracker {
     #[inline]
-    fn observe(&mut self, score: f64, mod_pep_idx: u32, pep_id: PeptideId, matched: usize) {
+    fn observe(
+        &mut self,
+        score: f64,
+        mod_pep_idx: u32,
+        pep_id: PeptideId,
+        matched: usize,
+        db: &DatabaseIndex,
+        arena: &ProteinArena,
+    ) {
         if score <= 0.0 {
             return;
         }
@@ -55,10 +71,17 @@ impl TopTwoTracker {
             self.best_matched = matched_u16;
             return;
         }
-        if pep_id == self.best_pep {
+        let same_il_seq = pep_id == self.best_pep
+            || (score > self.second_score
+                && seqs_equal_il(
+                    db.peptide_sequence(arena, pep_id),
+                    db.peptide_sequence(arena, self.best_pep),
+                ));
+        if same_il_seq {
             if score > self.best_score {
                 self.best_score = score;
                 self.best_idx = mod_pep_idx;
+                self.best_pep = pep_id;
                 self.best_matched = matched_u16;
             }
         } else if score > self.best_score {
@@ -152,6 +175,7 @@ pub fn search_spectra_bruteforce(
     ms2_params: &MsmsAnalyzerParams,
     is_deisotoped_mh: bool,
 ) -> Vec<Option<RawPsmHit>> {
+    let _ = is_deisotoped_mh;
     spectra
         .par_iter()
         .map_init(
@@ -171,7 +195,8 @@ pub fn search_spectra_bruteforce(
                     water_loss: ms2_params.water_loss,
                     ammonia_loss: ms2_params.ammonia_loss,
                     dependent_losses: ms2_params.dependent_losses,
-                    ms2_deisotoped_to_mh_plus: is_deisotoped_mh || !ms2_params.higher_charges,
+                    ms2_deisotoped_to_mh_plus: !ms2_params.higher_charges,
+                    use_a2_instead_of_b1: true,
                 };
 
                 let mut tracker = TopTwoTracker::default();
@@ -179,12 +204,13 @@ pub fn search_spectra_bruteforce(
                     let global_idx = (lo + offset) as u32;
                     let seq = db.peptide_sequence(arena, entry.peptide_id);
                     resolve_entry_mod_state_into(db, arena, params, reg, entry, mod_state);
-                    generate_theoretical_ions_into(
+                    generate_theoretical_ions_with_diagnostics_into(
                         seq,
                         &mod_state.res_deltas,
                         mod_state.nterm_delta,
                         mod_state.cterm_delta,
                         &mod_state.dep_losses,
+                        &mod_state.diagnostic_mzs,
                         cfg,
                         ions,
                     );
@@ -198,7 +224,7 @@ pub fn search_spectra_bruteforce(
                         ms2_params.window_da,
                         spec.precursor_neutral_mass,
                     );
-                    tracker.observe(score, global_idx, entry.peptide_id, matched);
+                    tracker.observe(score, global_idx, entry.peptide_id, matched, db, arena);
                 }
                 tracker.into_hit(db, spec)
             },
@@ -240,9 +266,9 @@ pub fn search_spectra_indexed(
         if lo >= hi {
             continue;
         }
+        let _ = is_deisotoped_mh;
         let is_etd = matches!(spec.frag, FragMethod::Etd);
-        let emit_2plus =
-            !is_deisotoped_mh && ms2_params.higher_charges && spec.precursor_charge >= 3;
+        let emit_2plus = ms2_params.higher_charges && spec.precursor_charge >= 3;
         let slab_id = (spec.precursor_neutral_mass / SLAB_WIDTH_DA).floor() as i32;
         keyed_specs.push((
             SlabGroupKey {
@@ -302,6 +328,7 @@ pub fn search_spectra_indexed(
                 ammonia_loss: ms2_params.ammonia_loss,
                 dependent_losses: ms2_params.dependent_losses,
                 ms2_deisotoped_to_mh_plus: !key.emit_2plus,
+                use_a2_instead_of_b1: true,
             };
 
             // Build flat candidate theoretical-ion pool + CSR inverted index over primary ions
@@ -309,6 +336,7 @@ pub fn search_spectra_indexed(
             let mut dep_pool: Vec<i16> = Vec::with_capacity(n_cands * 28);
             let mut cand_ion_slices: Vec<(u32, u16)> = Vec::with_capacity(n_cands);
             let mut bin_pairs: Vec<(u32, u32)> = Vec::with_capacity(n_cands * 16);
+            let mut max_bin = 0_usize;
 
             let mut mod_state = ResolvedModState::default();
             let mut ions = TheoreticalIons::default();
@@ -316,12 +344,13 @@ pub fn search_spectra_indexed(
             for (local_idx, entry) in db.entries[entry_lo..entry_hi].iter().enumerate() {
                 let seq = db.peptide_sequence(arena, entry.peptide_id);
                 resolve_entry_mod_state_into(db, arena, params, reg, entry, &mut mod_state);
-                generate_theoretical_ions_into(
+                generate_theoretical_ions_with_diagnostics_into(
                     seq,
                     &mod_state.res_deltas,
                     mod_state.nterm_delta,
                     mod_state.cterm_delta,
                     &mod_state.dep_losses,
+                    &mod_state.diagnostic_mzs,
                     cfg,
                     &mut ions,
                 );
@@ -336,14 +365,17 @@ pub fn search_spectra_indexed(
                     .zip(ions.dependent_parent[..count as usize].iter())
                 {
                     if dep < 0 {
-                        let b = quantize_mz_bin(mz) as u32;
-                        bin_pairs.push((b, local_idx as u32));
+                        let b_usize = quantize_mz_bin(mz);
+                        if b_usize > max_bin {
+                            max_bin = b_usize;
+                        }
+                        bin_pairs.push((b_usize as u32, local_idx as u32));
                     }
                 }
             }
 
-            // Build CSR posting array (`bin_offsets[0 .. MAX_BIN_INDEX + 2]`, `postings`)
-            let num_bins = MAX_BIN_INDEX + 1;
+            // Build tight slab-bounded CSR posting array (`bin_offsets[0 .. max_bin + 2]`, `postings`)
+            let num_bins = max_bin + 1;
             let mut bin_offsets = vec![0_u32; num_bins + 1];
             for &(b, _) in &bin_pairs {
                 bin_offsets[(b as usize) + 1] += 1;
@@ -382,8 +414,12 @@ pub fn search_spectra_indexed(
                         continue;
                     }
                     let (b_lo, b_hi) = probe_bin_bounds(peak_mz, ms2_params.match_tolerance);
+                    if b_lo > max_bin {
+                        continue;
+                    }
+                    let b_hi_clamped = b_hi.min(max_bin);
                     let p_start = bin_offsets[b_lo] as usize;
-                    let p_end = bin_offsets[b_hi + 1] as usize;
+                    let p_end = bin_offsets[b_hi_clamped + 1] as usize;
                     for &cand_local in &postings[p_start..p_end] {
                         if cand_local >= local_lo
                             && cand_local < local_hi
@@ -414,7 +450,7 @@ pub fn search_spectra_indexed(
                     );
                     let global_idx = (entry_lo + c_idx) as u32;
                     let pep_id = db.entries[entry_lo + c_idx].peptide_id;
-                    tracker.observe(score, global_idx, pep_id, matched);
+                    tracker.observe(score, global_idx, pep_id, matched, db, arena);
                 }
 
                 local_out.push((spec_idx, tracker.into_hit(db, spec)));
@@ -504,6 +540,7 @@ mod tests {
                     frag_method,
                     precursor_charge: z,
                     ms2_deisotoped_to_mh_plus: is_deiso,
+                    use_a2_instead_of_b1: true,
                     ..FragmentGenConfig::default()
                 },
             );
@@ -612,5 +649,194 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn deisotoped_mh_mode_does_not_penalize_z3_precursors_with_duplicate_2plus_ions() {
+        let fasta = ">sp|P00001|PROT1_HUMAN Test1\nMAAQFLTFKR\n";
+        let arena = ProteinArena::from_fasta_str(fasta, None, false, None).expect("arena");
+        let reg = ModificationRegistry::builtin_defaults();
+        let params = DigestAndModParams {
+            isobaric_internal_delta: Some(229.162_932_141),
+            isobaric_terminal_delta: Some(229.162_932_141),
+            ..DigestAndModParams::default()
+        };
+        let db = DatabaseIndex::build(&arena, &params);
+        let entry = &db.entries[0];
+        let mut mod_state = ResolvedModState::default();
+        resolve_entry_mod_state_into(&db, &arena, &params, &reg, entry, &mut mod_state);
+        let seq = db.peptide_sequence(&arena, entry.peptide_id);
+        let ions_1plus = generate_theoretical_ions(
+            seq,
+            &mod_state.res_deltas,
+            mod_state.nterm_delta,
+            mod_state.cterm_delta,
+            &mod_state.dep_losses,
+            FragmentGenConfig {
+                frag_method: FragMethod::Hcd,
+                precursor_charge: 3,
+                ms2_deisotoped_to_mh_plus: true,
+                use_a2_instead_of_b1: true,
+                ..FragmentGenConfig::default()
+            },
+        );
+        let mut mzs = ions_1plus.mzs.clone();
+        mzs.sort_by(|a, b| a.total_cmp(b));
+        mzs.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+        let n_p = mzs.len();
+        let spec_z3 = PreparedMs2Spectrum {
+            scan_number: ScanNumber(17922),
+            rt_min: 20.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            precursor_mz: neutral_mass_to_mz(entry.neutral_mass, 3),
+            precursor_charge: 3,
+            precursor_neutral_mass: entry.neutral_mass,
+            precursor_intensity: 1e7,
+            inv_k0: None,
+            mzs: mzs.clone(),
+            intensities: vec![50_000.0; n_p],
+            topx_ranks: vec![0; n_p],
+        };
+        let spec_z2 = PreparedMs2Spectrum {
+            precursor_mz: neutral_mass_to_mz(entry.neutral_mass, 2),
+            precursor_charge: 2,
+            ..spec_z3.clone()
+        };
+        let ms2 = MsmsAnalyzerParams::default_ftms(); // deisotoping=true, higher_charges=true
+        let hit_z3_deiso = search_spectra_indexed(
+            &db,
+            &arena,
+            &params,
+            &reg,
+            std::slice::from_ref(&spec_z3),
+            5.0,
+            &ms2,
+            true,
+        )[0]
+        .expect("z3 deiso hit");
+        let hit_z2_deiso =
+            search_spectra_indexed(&db, &arena, &params, &reg, &[spec_z2], 5.0, &ms2, true)[0]
+                .expect("z2 deiso hit");
+
+        // Also build a spectrum where all 2+ theoretical ions ARE present alongside 1+ ions
+        let ions_1p_2p = generate_theoretical_ions(
+            seq,
+            &mod_state.res_deltas,
+            mod_state.nterm_delta,
+            mod_state.cterm_delta,
+            &mod_state.dep_losses,
+            FragmentGenConfig {
+                frag_method: FragMethod::Hcd,
+                precursor_charge: 3,
+                ms2_deisotoped_to_mh_plus: false,
+                use_a2_instead_of_b1: true,
+                ..FragmentGenConfig::default()
+            },
+        );
+        let mut mzs_12 = ions_1p_2p.mzs.clone();
+        mzs_12.sort_by(|a, b| a.total_cmp(b));
+        mzs_12.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+        let n_p12 = mzs_12.len();
+        let spec_z3_with_2p = PreparedMs2Spectrum {
+            mzs: mzs_12,
+            intensities: vec![50_000.0; n_p12],
+            topx_ranks: vec![0; n_p12],
+            ..spec_z3
+        };
+        let hit_z3_with_2p = search_spectra_indexed(
+            &db,
+            &arena,
+            &params,
+            &reg,
+            &[spec_z3_with_2p],
+            5.0,
+            &ms2,
+            false,
+        )[0]
+        .expect("z3 1+/2+ hit");
+
+        // Cox et al. 2011: max(Score_1plus, Score_1plus_2plus) ensures z=3 with only 1+ MH+ peaks
+        // suffers ZERO 2+ penalty (0-ULP identical to z=2), while z=3 with 2+ peaks gains full 1+/2+ score!
+        assert_eq!(hit_z3_deiso.score.to_bits(), hit_z2_deiso.score.to_bits());
+        assert!(hit_z3_with_2p.score > hit_z3_deiso.score + 15.0);
+    }
+
+    #[test]
+    fn search_does_not_zero_delta_score_on_isoleucine_leucine_isobaric_paralogs() {
+        // Real Scan 19620 / histone pattern: P00001 has DALLLIFANK, paralog P00002 has DALILIFANK (I vs L = 0.0 Da)
+        let fasta = ">sp|P00001|TRIM23_HUMAN Paralog1\nMDALLLIFANKR\n\
+                     >sp|P00002|TRIM23B_HUMAN Paralog2\nMDALILIFANKR\n";
+        let arena = ProteinArena::from_fasta_str(fasta, None, false, None).expect("arena");
+        let reg = ModificationRegistry::builtin_defaults();
+        let params = DigestAndModParams::default();
+        let db = DatabaseIndex::build(&arena, &params);
+        assert!(db.peptides.len() >= 2);
+
+        let entry = &db.entries[0];
+        let mut mod_state = ResolvedModState::default();
+        resolve_entry_mod_state_into(&db, &arena, &params, &reg, entry, &mut mod_state);
+        let seq = db.peptide_sequence(&arena, entry.peptide_id);
+        let ions = generate_theoretical_ions(
+            seq,
+            &mod_state.res_deltas,
+            mod_state.nterm_delta,
+            mod_state.cterm_delta,
+            &mod_state.dep_losses,
+            FragmentGenConfig {
+                frag_method: FragMethod::Hcd,
+                precursor_charge: 2,
+                ms2_deisotoped_to_mh_plus: true,
+                use_a2_instead_of_b1: true,
+                ..FragmentGenConfig::default()
+            },
+        );
+        let mut mzs = ions.mzs.clone();
+        mzs.sort_by(|a, b| a.total_cmp(b));
+        mzs.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+        let n_p = mzs.len();
+        let spec = PreparedMs2Spectrum {
+            scan_number: ScanNumber(19620),
+            rt_min: 51.9,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            precursor_mz: neutral_mass_to_mz(entry.neutral_mass, 2),
+            precursor_charge: 2,
+            precursor_neutral_mass: entry.neutral_mass,
+            precursor_intensity: 1e8,
+            inv_k0: None,
+            mzs,
+            intensities: vec![50_000.0; n_p],
+            topx_ranks: vec![0; n_p],
+        };
+        let ms2 = MsmsAnalyzerParams::default_ftms();
+        let hit_ix = search_spectra_indexed(
+            &db,
+            &arena,
+            &params,
+            &reg,
+            std::slice::from_ref(&spec),
+            5.0,
+            &ms2,
+            true,
+        )[0]
+        .expect("ix hit");
+        let hit_bf = search_spectra_bruteforce(
+            &db,
+            &arena,
+            &params,
+            &reg,
+            std::slice::from_ref(&spec),
+            5.0,
+            &ms2,
+            true,
+        )[0]
+        .expect("bf hit");
+        assert_eq!(hit_ix, hit_bf);
+        assert!(
+            hit_ix.delta_score > 50.0,
+            "I/L isobaric paralog must not collapse delta_score to 0.0: got {}",
+            hit_ix.delta_score
+        );
     }
 }

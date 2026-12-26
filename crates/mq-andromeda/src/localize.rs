@@ -1,3 +1,4 @@
+use mq_core::chem::MASS_PROTON;
 use mq_core::digest::{MOD_POS_CTERM, MOD_POS_NTERM};
 use mq_core::{
     DatabaseIndex, DigestAndModParams, ModId, ModPeptideEntry, ModificationDef,
@@ -6,7 +7,9 @@ use mq_core::{
 use mq_ms1::PreparedMs2Spectrum;
 
 use crate::binomial::score_ions_against_spectrum;
-use crate::fragments::{generate_theoretical_ions_into, FragmentGenConfig, TheoreticalIons};
+use crate::fragments::{
+    generate_theoretical_ions_with_diagnostics_into, FragmentGenConfig, TheoreticalIons,
+};
 
 const MAX_EXACT_COMBINATIONS: usize = 256;
 
@@ -92,6 +95,15 @@ pub fn localize_entry_ptm_sites(
     let mut res_fixed = vec![false; len];
     let mut base_res_deltas = vec![0.0_f64; len];
     let mut base_dep_losses: Vec<(usize, f64)> = Vec::new();
+    let mut diag_mzs: Vec<f64> = Vec::new();
+    let mut push_diag = |d_neutral: f64| {
+        if d_neutral > 0.0 {
+            let mz = d_neutral + MASS_PROTON;
+            if !diag_mzs.iter().any(|&x| (x - mz).abs() < 1e-6) {
+                diag_mzs.push(mz);
+            }
+        }
+    };
 
     // 1. Fixed modifications
     let first_aa = seq[0];
@@ -101,15 +113,23 @@ pub fn localize_entry_ptm_sites(
             if fmod.matches_nterm(pep.can_be_protein_nterm, first_aa) {
                 nterm_delta += fmod.delta_mass;
                 nterm_fixed = true;
+                for &d in &fmod.diagnostic_ions {
+                    push_diag(d);
+                }
             }
         } else if fmod.is_cterm_mod() {
             if fmod.matches_cterm(pep.can_be_protein_cterm, last_aa) {
                 cterm_delta += fmod.delta_mass;
                 cterm_fixed = true;
+                for &d in &fmod.diagnostic_ions {
+                    push_diag(d);
+                }
             }
         } else {
+            let mut any_hit = false;
             for (i, &aa) in seq.iter().enumerate() {
                 if fmod.matches_residue(aa, i, len) {
+                    any_hit = true;
                     base_res_deltas[i] += fmod.delta_mass;
                     res_fixed[i] = true;
                     for &nl in &fmod.neutral_losses {
@@ -117,6 +137,11 @@ pub fn localize_entry_ptm_sites(
                             base_dep_losses.push((i, nl));
                         }
                     }
+                }
+            }
+            if any_hit {
+                for &d in &fmod.diagnostic_ions {
+                    push_diag(d);
                 }
             }
         }
@@ -153,10 +178,16 @@ pub fn localize_entry_ptm_sites(
         if placement.pos == MOD_POS_NTERM {
             if !nterm_fixed {
                 nterm_delta = vmod.delta_mass;
+                for &d in &vmod.diagnostic_ions {
+                    push_diag(d);
+                }
             }
         } else if placement.pos == MOD_POS_CTERM {
             if !cterm_fixed {
                 cterm_delta = vmod.delta_mass;
+                for &d in &vmod.diagnostic_ions {
+                    push_diag(d);
+                }
             }
         } else {
             let idx = placement.pos as usize;
@@ -168,6 +199,9 @@ pub fn localize_entry_ptm_sites(
                         base_dep_losses.push((idx, nl));
                     }
                 }
+                for &d in &vmod.diagnostic_ions {
+                    push_diag(d);
+                }
             }
         }
     }
@@ -175,6 +209,9 @@ pub fn localize_entry_ptm_sites(
     let k_mods = initial_target_positions.len();
     if k_mods == 0 {
         return None;
+    }
+    for &d in &target_mod.diagnostic_ions {
+        push_diag(d);
     }
 
     // 4. All eligible candidate residue positions for `target_mod`
@@ -189,13 +226,15 @@ pub fn localize_entry_ptm_sites(
         return None;
     }
 
+    let _ = is_deisotoped_mh;
     let cfg = FragmentGenConfig {
         frag_method: spec.frag,
         precursor_charge: spec.precursor_charge,
         water_loss: ms2_params.water_loss,
         ammonia_loss: ms2_params.ammonia_loss,
         dependent_losses: ms2_params.dependent_losses,
-        ms2_deisotoped_to_mh_plus: is_deisotoped_mh || !ms2_params.higher_charges,
+        ms2_deisotoped_to_mh_plus: !ms2_params.higher_charges,
+        use_a2_instead_of_b1: true,
     };
 
     let mut work_deltas = base_res_deltas.clone();
@@ -215,12 +254,13 @@ pub fn localize_entry_ptm_sites(
                 }
             }
         }
-        generate_theoretical_ions_into(
+        generate_theoretical_ions_with_diagnostics_into(
             seq,
             &work_deltas,
             nterm_delta,
             cterm_delta,
             &work_losses,
+            &diag_mzs,
             cfg,
             &mut ions,
         );

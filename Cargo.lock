@@ -332,6 +332,7 @@ name = "mq-andromeda"
 version = "0.1.0"
 dependencies = [
  "mq-core",
+ "mq-io",
  "mq-ms1",
  "rayon",
  "rustc-hash",
@@ -343,6 +344,7 @@ name = "mq-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "itoa",
  "mq-andromeda",
@@ -354,7 +356,6 @@ dependencies = [
  "mq-quant",
  "rayon",
  "rustc-hash",
- "ryu",
  "serde",
  "serde_json",
 ]
@@ -422,6 +423,7 @@ dependencies = [
 name = "mq-quant"
 version = "0.1.0"
 dependencies = [
+ "mq-andromeda",
  "mq-core",
  "mq-fdr",
  "mq-io",
@@ -571,12 +573,6 @@ checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
 dependencies = [
  "twox-hash",
 ]
-
-[[package]]
-name = "ryu"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "serde"

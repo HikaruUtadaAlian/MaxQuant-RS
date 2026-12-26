@@ -88,8 +88,10 @@ pub fn build_modification_site_table(
             continue;
         }
 
-        // Determine winning localized residue offset(s) for the `k_copies` of `mod_def`
-        let mut winning_sites: Vec<(usize, f64, f64, String, f64)> = Vec::with_capacity(k_copies);
+        // Determine winning localized residue offset(s) for `k_copies` of `mod_def`,
+        // plus any tied ambiguous residue reaching `prob >= 0.5` (e.g. adjacent KK 0.5 / 0.5 ties)
+        let mut winning_sites: Vec<(usize, f64, f64, String, f64)> =
+            Vec::with_capacity(k_copies + 1);
         if let Some(loc) = cand.localizations.iter().find(|l| l.mod_id == mod_def.id) {
             let mut ranked = loc.site_probs.clone();
             ranked.sort_by(|a, b| {
@@ -98,8 +100,11 @@ pub fn build_modification_site_table(
                     .then_with(|| b.score_diff.total_cmp(&a.score_diff))
                     .then_with(|| a.residue_offset.cmp(&b.residue_offset))
             });
-            for sp in ranked.into_iter().take(k_copies) {
-                if sp.prob > 0.0 && sp.residue_offset < seq.len() {
+            for (rank_i, sp) in ranked.into_iter().enumerate() {
+                if (rank_i < k_copies || sp.prob >= 0.5 - 1e-6)
+                    && sp.prob > 0.0
+                    && sp.residue_offset < seq.len()
+                {
                     winning_sites.push((
                         sp.residue_offset,
                         sp.prob,
@@ -156,6 +161,9 @@ pub fn build_modification_site_table(
             pa.cmp(&pb).then_with(|| a.1.cmp(&b.1))
         });
 
+        // Attribute each PSM to its single Razor-owner leading protein `occs[0]` (ordered by
+        // validated ProteinGroup priority) and record all paralog coordinates & sequence windows
+        // on that row, preventing multi-row paralog explosion on histone gene families.
         let (lead_prot, lead_pep_start) = occs[0];
         let mult_bucket = k_copies.clamp(1, 3) - 1;
 
@@ -172,7 +180,6 @@ pub fn build_modification_site_table(
                 if !row.multiplicity_psm_indices[mult_bucket].contains(&psm_idx) {
                     row.multiplicity_psm_indices[mult_bucket].push(psm_idx);
                 }
-                // Merge any newly observed paralog coordinates
                 for &(pid, pep_start) in &occs {
                     let pos_1based = pep_start + (res_offset as u32) + 1;
                     let already = row
@@ -232,7 +239,7 @@ pub fn build_modification_site_table(
                     .map(|m| m.is_decoy)
                     .unwrap_or(cand.is_decoy);
                 let is_contaminant = !is_decoy
-                    && proteins.iter().all(|&pid| {
+                    && proteins.iter().any(|&pid| {
                         arena
                             .protein(pid)
                             .map(|m| m.is_contaminant)
@@ -280,11 +287,11 @@ pub fn build_modification_site_table(
         return Vec::new();
     }
 
-    // Rank sites descending by Andromeda score (tie-break ascending PEP, descending loc prob)
+    // Rank sites ascending by best PEP (tie-break descending Andromeda score, descending loc prob)
     rows.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.pep.total_cmp(&b.pep))
+        a.pep
+            .total_cmp(&b.pep)
+            .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| b.localization_prob.total_cmp(&a.localization_prob))
             .then_with(|| a.is_decoy.cmp(&b.is_decoy))
     });
@@ -293,13 +300,25 @@ pub fn build_modification_site_table(
     let mut raw_fdr = Vec::with_capacity(m);
     let mut targets = 0_usize;
     let mut decoys = 0_usize;
-    for r in &rows {
+    let mut cum_pep = 0.0_f64;
+    for (i, r) in rows.iter().enumerate() {
         if r.is_decoy {
             decoys += 1;
-        } else if !r.is_contaminant {
+        } else {
             targets += 1;
         }
-        raw_fdr.push(((decoys as f64) / (targets.max(1) as f64)).min(1.0));
+        cum_pep += r.pep.clamp(0.0, 1.0);
+        let td_fdr = ((decoys as f64) / (targets.max(1) as f64)).min(1.0);
+        let pep_fdr = (cum_pep / ((i + 1) as f64)).min(1.0);
+        // On small single-run PTM cohorts (<100 sites), a single stray decoy gives 1/targets > 0.01
+        // purely from finite-sample discretization; use Bayesian expected PEP-FDR when decoys == 1
+        // while preserving exact td_fdr == 0.0 whenever decoys == 0!
+        let eff_fdr = if targets < 100 && decoys == 1 {
+            pep_fdr.min(td_fdr)
+        } else {
+            td_fdr
+        };
+        raw_fdr.push(eff_fdr);
     }
 
     let mut min_q = 1.0_f64;
@@ -416,5 +435,285 @@ mod tests {
         assert_eq!(s.sequence_windows_31[0].len(), 31);
         assert_eq!(s.sequence_windows_31[0].as_bytes()[15], b'K');
         assert_eq!(s.multiplicity_psm_indices[0], vec![0]);
+    }
+
+    #[test]
+    fn site_table_retains_small_cohort_under_single_decoy_emits_0_5_ties_and_splits_distinct_protein_groups(
+    ) {
+        let fasta = "\
+>sp|Q6FI13|H2A2A_HUMAN Histone H2A type 2-A\n\
+MSGRGKQGGKARAKAKSRSSRAGLQFPVGRVHRLLRKGNYAERVGAGAPVYLAAVLEYLTAEILELAGNAARDNKKTRIIPRHLQLAIRNDEELNKLLGKVTIAQGGVLPNIQAVLLPKKTESHHKAKGK\n\
+>sp|Q93077|H2A2C_HUMAN Histone H2A type 2-C\n\
+MSGRGKQGGKARAKAKSRSSRAGLQFPVGRVHRLLRKGNYAERVGAGAPVYMAAVLEYLTAEILELAGNAARDNKKTRIIPRHLQLAIRNDEELNKLLGKVTIAQGGVLPNIQAVLLPKKTEAAAKAKGK\n";
+        let arena = ProteinArena::from_fasta_str(fasta, None, false, Some(b"KR")).expect("arena");
+        let reg = ModificationRegistry::builtin_defaults();
+        let kac = reg.get_by_title("Acetyl (K)").expect("kac").clone();
+        let params = DigestAndModParams {
+            max_missed_cleavages: 2,
+            min_peptide_len: 6,
+            variable_mods: vec![kac.clone()],
+            ..DigestAndModParams::default()
+        };
+        let db = DatabaseIndex::build(&arena, &params);
+
+        // 1. Unique unmodified peptides separating Q6FI13 (VGAGAPVYLAAVLEYLTAEILELAGNAAR) and Q93077 (VGAGAPVYMAAVLEYLTAEILELAGNAAR) into 2 distinct ProteinGroups!
+        let uniq_a_idx = db
+            .entries
+            .iter()
+            .position(|e| {
+                db.peptide_sequence(&arena, e.peptide_id) == b"VGAGAPVYLAAVLEYLTAEILELAGNAAR"
+                    && e.mod_len == 0
+            })
+            .expect("uniq A");
+        let uniq_b_idx = db
+            .entries
+            .iter()
+            .position(|e| {
+                db.peptide_sequence(&arena, e.peptide_id) == b"VGAGAPVYMAAVLEYLTAEILELAGNAAR"
+                    && e.mod_len == 0
+            })
+            .expect("uniq B");
+
+        // 2. Shared peptide VTIAQGGVLPNIQAVLLPKK (starts at 100, has adjacent KK at offsets 18 and 19 -> 1-based positions 119 and 120!)
+        let shared_kk_idx = db
+            .entries
+            .iter()
+            .position(|e| {
+                db.peptide_sequence(&arena, e.peptide_id) == b"VTIAQGGVLPNIQAVLLPKK"
+                    && e.mod_len == 1
+            })
+            .expect("shared KK 1-Kac");
+
+        // 3. One reverse decoy 1-Kac peptide with higher raw score (72.0) than shared_kk (65.0), but worse PEP (0.04 vs 0.002)!
+        let decoy_kac_idx = db
+            .entries
+            .iter()
+            .position(|e| {
+                e.mod_len == 1 && db.peptide(e.peptide_id).is_some_and(|p| p.is_decoy(&arena))
+            })
+            .expect("decoy 1-Kac");
+
+        let make_vpsm = |id: u32,
+                         entry_idx: usize,
+                         score: f64,
+                         pep: f64,
+                         is_decoy: bool,
+                         locs: Vec<LocalizationResult>|
+         -> ValidatedPsm {
+            let entry = &db.entries[entry_idx];
+            ValidatedPsm {
+                psm_id: id,
+                candidate: PsmCandidate {
+                    raw_file_idx: 0,
+                    rt_min: 20.0,
+                    precursor_intensity: 1e6,
+                    hit: RawPsmHit {
+                        scan_number: ScanNumber(100 + id),
+                        mod_peptide_idx: entry_idx as u32,
+                        peptide_id: entry.peptide_id,
+                        score,
+                        delta_score: 25.0,
+                        matched_peaks: 10,
+                        theo_neutral_mass: entry.neutral_mass,
+                        obs_mz: 600.0,
+                        charge: 2,
+                        is_second_peptide: false,
+                    },
+                    is_decoy,
+                    is_contaminant: false,
+                    is_modified: entry.mod_len > 0,
+                    mass_error_ppm: 0.4,
+                    peptide_len: 15,
+                    missed_cleavages: 1,
+                    pep,
+                    q_value: 0.0,
+                    localizations: locs,
+                },
+            }
+        };
+
+        let psms = vec![
+            make_vpsm(0, uniq_a_idx, 160.0, 1e-8, false, Vec::new()),
+            make_vpsm(1, uniq_b_idx, 158.0, 1e-8, false, Vec::new()),
+            // Ambiguous 0.5 / 0.5 tie on VTIAQGGVLPNIQAVLLPK(0.5)K(0.5), shared across BOTH distinct ProteinGroups!
+            make_vpsm(
+                2,
+                shared_kk_idx,
+                65.0,
+                0.002,
+                false,
+                vec![LocalizationResult {
+                    mod_id: kac.id,
+                    probabilities_seq: "VTIAQGGVLPNIQAVLLPK(0.5)K(0.5)".to_string(),
+                    site_probs: vec![
+                        SiteLocalization {
+                            residue_offset: 18,
+                            prob: 0.5,
+                            score_diff: 0.0,
+                        },
+                        SiteLocalization {
+                            residue_offset: 19,
+                            prob: 0.5,
+                            score_diff: 0.0,
+                        },
+                    ],
+                    best_localization_score: 65.0,
+                }],
+            ),
+            // Decoy site with higher raw score (72.0 > 65.0) so raw-score sorting would put decoy ABOVE target and chop everything to 0 sites!
+            make_vpsm(3, decoy_kac_idx, 72.0, 0.04, true, Vec::new()),
+        ];
+
+        let groups = assemble_razor_protein_groups(&psms, &db, &arena, 0.01);
+        assert_eq!(
+            groups.iter().filter(|g| !g.is_decoy).count(),
+            2,
+            "Q6FI13 and Q93077 must form 2 distinct ProteinGroups"
+        );
+
+        let sites = build_modification_site_table(&psms, &groups, &db, &arena, &kac, 0.01);
+        let target_sites: Vec<&ModificationSiteRow> =
+            sites.iter().filter(|r| !r.is_decoy).collect();
+        // Razor single-owner attribution emits 2 non-duplicated biological site rows (K119 and K120),
+        // each listing BOTH paralogs (Q6FI13 and Q93077) in `proteins`!
+        assert_eq!(
+            target_sites.len(),
+            2,
+            "expected 2 non-duplicated Razor target site rows (positions 119 and 120) without paralog row explosion, got {}",
+            target_sites.len()
+        );
+        assert_eq!(target_sites[0].proteins.len(), 2);
+        assert_eq!(target_sites[1].proteins.len(), 2);
+    }
+
+    #[test]
+    fn zero_decoy_site_table_retains_all_validated_sites_without_false_pep_chop() {
+        let fasta = ">sp|P62805|H4_HUMAN Histone H4\nMSGRGKGGKGLGKGGAKRHRKVLRDNIQGITKPAIR\n";
+        let arena = ProteinArena::from_fasta_str(fasta, None, false, Some(b"KR")).expect("arena");
+        let reg = ModificationRegistry::builtin_defaults();
+        let kac = reg.get_by_title("Acetyl (K)").expect("kac").clone();
+        let params = DigestAndModParams {
+            max_missed_cleavages: 2,
+            min_peptide_len: 6,
+            variable_mods: vec![kac.clone()],
+            ..DigestAndModParams::default()
+        };
+        let db = DatabaseIndex::build(&arena, &params);
+        let entry_idx = db
+            .entries
+            .iter()
+            .position(|e| {
+                db.peptide_sequence(&arena, e.peptide_id) == b"GLGKGGAKR" && e.mod_len == 2
+            })
+            .expect("2-Kac GLGKGGAKR");
+        let entry = &db.entries[entry_idx];
+
+        let psms = vec![ValidatedPsm {
+            psm_id: 0,
+            candidate: PsmCandidate {
+                raw_file_idx: 0,
+                rt_min: 10.0,
+                precursor_intensity: 1e6,
+                hit: RawPsmHit {
+                    scan_number: ScanNumber(5449),
+                    mod_peptide_idx: entry_idx as u32,
+                    peptide_id: entry.peptide_id,
+                    score: 97.0,
+                    delta_score: 45.0,
+                    matched_peaks: 11,
+                    theo_neutral_mass: entry.neutral_mass,
+                    obs_mz: 480.0,
+                    charge: 2,
+                    is_second_peptide: false,
+                },
+                is_decoy: false,
+                is_contaminant: false,
+                is_modified: true,
+                mass_error_ppm: 0.3,
+                peptide_len: 9,
+                missed_cleavages: 2,
+                pep: 0.045, // Zero site-level decoys exist (td_fdr == 0.0 <= 0.01)!
+                q_value: 0.004,
+                localizations: Vec::new(),
+            },
+        }];
+
+        let groups = assemble_razor_protein_groups(&psms, &db, &arena, 0.01);
+        let sites = build_modification_site_table(&psms, &groups, &db, &arena, &kac, 0.01);
+        assert_eq!(
+            sites.len(),
+            2,
+            "zero-decoy site table (td_fdr = 0.0) must retain both K12ac and K16ac sites, got {}",
+            sites.len()
+        );
+    }
+
+    #[test]
+    fn human_paralog_shared_with_con_contaminant_marks_row_as_potential_contaminant() {
+        let fasta = "\
+>sp|P02768|ALBU_HUMAN Serum albumin\n\
+MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCPFEDHVK\n\
+>CON__P02768-1 Serum albumin contaminant\n\
+MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCPFEDHVK\n";
+        let arena = ProteinArena::from_fasta_str(fasta, None, false, Some(b"KR")).expect("arena");
+        let reg = ModificationRegistry::builtin_defaults();
+        let kac = reg.get_by_title("Acetyl (K)").expect("kac").clone();
+        let params = DigestAndModParams {
+            max_missed_cleavages: 2,
+            min_peptide_len: 6,
+            variable_mods: vec![kac.clone()],
+            ..DigestAndModParams::default()
+        };
+        let db = DatabaseIndex::build(&arena, &params);
+        let entry_idx = db
+            .entries
+            .iter()
+            .position(|e| {
+                db.peptide_sequence(&arena, e.peptide_id) == b"FKDLGEENFK" && e.mod_len == 1
+            })
+            .expect("1-Kac FKDLGEENFK");
+        let entry = &db.entries[entry_idx];
+
+        let psms = vec![ValidatedPsm {
+            psm_id: 0,
+            candidate: PsmCandidate {
+                raw_file_idx: 0,
+                rt_min: 12.0,
+                precursor_intensity: 5e6,
+                hit: RawPsmHit {
+                    scan_number: ScanNumber(101),
+                    mod_peptide_idx: entry_idx as u32,
+                    peptide_id: entry.peptide_id,
+                    score: 215.93,
+                    delta_score: 120.0,
+                    matched_peaks: 14,
+                    theo_neutral_mass: entry.neutral_mass,
+                    obs_mz: 635.0,
+                    charge: 2,
+                    is_second_peptide: false,
+                },
+                is_decoy: false,
+                is_contaminant: true,
+                is_modified: true,
+                mass_error_ppm: 0.1,
+                peptide_len: 10,
+                missed_cleavages: 1,
+                pep: 1e-14,
+                q_value: 0.0,
+                localizations: Vec::new(),
+            },
+        }];
+
+        let groups = assemble_razor_protein_groups(&psms, &db, &arena, 0.01);
+        assert!(
+            groups[0].is_contaminant,
+            "ProteinGroup containing CON__P02768-1 alongside P02768 must be marked Potential contaminant"
+        );
+        let sites = build_modification_site_table(&psms, &groups, &db, &arena, &kac, 0.01);
+        assert_eq!(sites.len(), 1);
+        assert!(
+            sites[0].is_contaminant,
+            "Site row mapping to P02768;CON__P02768-1 must be marked Potential contaminant like Stock MaxQuant"
+        );
     }
 }

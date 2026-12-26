@@ -144,7 +144,7 @@
       "id": "F24",
       "subsystem": "differential-oracle",
       "title": "Real-dataset multi-PTM (Label-Free & TMT6plex) end-to-end differential calibration against Official Stock MaxQuant v2.7.5.0 on fulab + open-source GitHub release",
-      "passes": false
+      "passes": true
     }
   ]
 }

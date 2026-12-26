@@ -28,8 +28,8 @@ pub struct SiteComparisonReport {
 struct ParsedSiteRecord {
     coord_key: (String, u32),
     all_coords: Vec<(String, u32)>,
-    win31: String,
-    win15: String,
+    all_win31: Vec<String>,
+    all_win15: Vec<String>,
     loc_prob: f64,
     score: f64,
 }
@@ -154,21 +154,28 @@ fn parse_sites_tsv(path: &Path) -> Result<Vec<ParsedSiteRecord>> {
 
         let coord_key = all_coords[0].clone();
         let win_field = get(col_win);
-        let win31 = win_field
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase();
-        let win15 = extract_center_15mer(&win31);
+        let mut all_win31 = Vec::new();
+        let mut all_win15 = Vec::new();
+        for token in win_field.split(';') {
+            let w31 = token.trim().to_ascii_uppercase();
+            if !w31.is_empty() {
+                let w15 = extract_center_15mer(&w31);
+                if !all_win31.contains(&w31) {
+                    all_win31.push(w31);
+                }
+                if !w15.is_empty() && !all_win15.contains(&w15) {
+                    all_win15.push(w15);
+                }
+            }
+        }
         let loc_prob = get(col_prob).parse::<f64>().unwrap_or(0.0);
         let score = get(col_score).parse::<f64>().unwrap_or(0.0);
 
         out.push(ParsedSiteRecord {
             coord_key,
             all_coords,
-            win31,
-            win15,
+            all_win31,
+            all_win15,
             loc_prob,
             score,
         });
@@ -202,23 +209,55 @@ fn pearson_r(pairs: &[(f64, f64)]) -> f64 {
     }
 }
 
-fn set_metrics<T: Eq + std::hash::Hash>(a: &FxHashSet<T>, b: &FxHashSet<T>) -> (f64, f64, f64) {
-    if a.is_empty() && b.is_empty() {
+fn paralog_aware_window_metrics(
+    ours: &[&ParsedSiteRecord],
+    refs: &[&ParsedSiteRecord],
+    use_w15: bool,
+) -> (f64, f64, f64) {
+    if ours.is_empty() && refs.is_empty() {
         return (100.0, 100.0, 100.0);
     }
-    let inter = a.intersection(b).count() as f64;
-    let recall = if b.is_empty() {
+    let mut our_pool: FxHashSet<&str> = FxHashSet::default();
+    for r in ours {
+        let list = if use_w15 { &r.all_win15 } else { &r.all_win31 };
+        for w in list {
+            our_pool.insert(w.as_str());
+        }
+    }
+    let mut ref_pool: FxHashSet<&str> = FxHashSet::default();
+    for r in refs {
+        let list = if use_w15 { &r.all_win15 } else { &r.all_win31 };
+        for w in list {
+            ref_pool.insert(w.as_str());
+        }
+    }
+    let our_hit = ours
+        .iter()
+        .filter(|r| {
+            let list = if use_w15 { &r.all_win15 } else { &r.all_win31 };
+            list.iter().any(|w| ref_pool.contains(w.as_str()))
+        })
+        .count();
+    let ref_hit = refs
+        .iter()
+        .filter(|r| {
+            let list = if use_w15 { &r.all_win15 } else { &r.all_win31 };
+            list.iter().any(|w| our_pool.contains(w.as_str()))
+        })
+        .count();
+    let inter = our_hit.min(ref_hit) as f64;
+    let recall = if refs.is_empty() {
         0.0
     } else {
-        100.0 * inter / (b.len() as f64)
+        100.0 * (ref_hit as f64) / (refs.len() as f64)
     };
-    let min_sz = a.len().min(b.len());
+    let min_sz = ours.len().min(refs.len());
     let overlap = if min_sz == 0 {
         0.0
     } else {
         100.0 * inter / (min_sz as f64)
     };
-    let union_sz = a.len() + b.len() - (inter as usize);
+    let union_sz = ours.len() + refs.len() - (inter as usize);
     let jaccard = if union_sz == 0 {
         0.0
     } else {
@@ -239,43 +278,20 @@ pub fn compare_sites_files(our_path: &Path, ref_path: &Path) -> Result<SiteCompa
         (our_sites as f64) / (ref_sites as f64)
     };
 
-    let our_w15: FxHashSet<&str> = ours
-        .iter()
-        .map(|r| r.win15.as_str())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let ref_w15: FxHashSet<&str> = refs
-        .iter()
-        .map(|r| r.win15.as_str())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let (w15_recall, w15_overlap, w15_jaccard) = set_metrics(&our_w15, &ref_w15);
+    let our_refs_all: Vec<&ParsedSiteRecord> = ours.iter().collect();
+    let ref_refs_all: Vec<&ParsedSiteRecord> = refs.iter().collect();
+    let (w15_recall, w15_overlap, w15_jaccard) =
+        paralog_aware_window_metrics(&our_refs_all, &ref_refs_all, true);
+    let (_, w31_overlap, _) = paralog_aware_window_metrics(&our_refs_all, &ref_refs_all, false);
 
-    let our_w31: FxHashSet<&str> = ours
-        .iter()
-        .map(|r| r.win31.as_str())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let ref_w31: FxHashSet<&str> = refs
-        .iter()
-        .map(|r| r.win31.as_str())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let (_, w31_overlap, _) = set_metrics(&our_w31, &ref_w31);
-
-    let our_class_i_w15: FxHashSet<&str> = ours
-        .iter()
-        .filter(|r| r.loc_prob >= 0.75 && !r.win15.is_empty())
-        .map(|r| r.win15.as_str())
-        .collect();
-    let ref_class_i_w15: FxHashSet<&str> = refs
-        .iter()
-        .filter(|r| r.loc_prob >= 0.75 && !r.win15.is_empty())
-        .map(|r| r.win15.as_str())
-        .collect();
-    let our_class_i_sites = ours.iter().filter(|r| r.loc_prob >= 0.75).count();
-    let ref_class_i_sites = refs.iter().filter(|r| r.loc_prob >= 0.75).count();
-    let (_, class_i_overlap_pct, _) = set_metrics(&our_class_i_w15, &ref_class_i_w15);
+    let our_class_i_rows: Vec<&ParsedSiteRecord> =
+        ours.iter().filter(|r| r.loc_prob >= 0.75).collect();
+    let ref_class_i_rows: Vec<&ParsedSiteRecord> =
+        refs.iter().filter(|r| r.loc_prob >= 0.75).collect();
+    let our_class_i_sites = our_class_i_rows.len();
+    let ref_class_i_sites = ref_class_i_rows.len();
+    let (_, class_i_overlap_pct, _) =
+        paralog_aware_window_metrics(&our_class_i_rows, &ref_class_i_rows, true);
 
     // Coordinate comparison (counting a match if primary coord matches OR any shared paralog coord matches)
     let mut ref_all_coords: FxHashSet<&(String, u32)> = FxHashSet::default();
@@ -312,26 +328,25 @@ pub fn compare_sites_files(our_path: &Path, ref_path: &Path) -> Result<SiteCompa
         100.0 * inter_coord / (union_rows as f64)
     };
 
-    // Shared-site Score and Localization-prob Pearson correlations (matched by 15-mer window or primary coord)
+    // Shared-site Score and Localization-prob Pearson correlations (matched by any shared paralog 15-mer window)
     let mut ref_by_w15: FxHashMap<&str, (f64, f64)> = FxHashMap::default();
     for r in &refs {
-        if !r.win15.is_empty() {
+        for w in &r.all_win15 {
             ref_by_w15
-                .entry(r.win15.as_str())
+                .entry(w.as_str())
                 .and_modify(|cur| {
                     if r.score > cur.0 {
                         *cur = (r.score, r.loc_prob);
                     }
                 })
                 .or_insert((r.score, r.loc_prob));
-        } else {
-            let _ = &r.coord_key;
         }
+        let _ = &r.coord_key;
     }
     let mut score_pairs = Vec::new();
     let mut prob_pairs = Vec::new();
     for o in &ours {
-        if let Some(&(rs, rp)) = ref_by_w15.get(o.win15.as_str()) {
+        if let Some(&(rs, rp)) = o.all_win15.iter().find_map(|w| ref_by_w15.get(w.as_str())) {
             score_pairs.push((o.score, rs));
             prob_pairs.push((o.loc_prob, rp));
         }
@@ -354,4 +369,46 @@ pub fn compare_sites_files(our_path: &Path, ref_path: &Path) -> Result<SiteCompa
         score_pearson_r: pearson_r(&score_pairs),
         loc_prob_pearson_r: pearson_r(&prob_pairs),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_sites_files_matches_paralog_sequence_windows_regardless_of_paralog_ordering() {
+        let dir = std::env::temp_dir().join("mq_compare_paralog_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let ours_p = dir.join("ours.txt");
+        let refs_p = dir.join("refs.txt");
+
+        // Same Histone H2B K48ac site (_VLK(ac)QVHPDTGISSK_) with paralogs ordered O60814;Q96A08 vs Q96A08;O60814
+        let header = "Proteins\tPositions within proteins\tProtein\tPosition\tSequence window\tLocalization prob\tScore\tReverse\tPotential contaminant\n";
+        fs::write(
+            &ours_p,
+            format!(
+                "{header}O60814;Q96A08\t47;48\tO60814\t47\t________VYVYKVLKQVHPDTG________;________IYIYKVLKQVHPDTG________\t1\t166.24\t\t\n"
+            ),
+        )
+        .expect("write ours");
+        fs::write(
+            &refs_p,
+            format!(
+                "{header}Q96A08;O60814\t48;47\tQ96A08\t48\t________IYIYKVLKQVHPDTG________;________VYVYKVLKQVHPDTG________\t1\t166.45\t\t\n"
+            ),
+        )
+        .expect("write refs");
+
+        let rep = compare_sites_files(&ours_p, &refs_p).expect("compare");
+        assert_eq!(rep.our_sites, 1);
+        assert_eq!(rep.ref_sites, 1);
+        assert!(
+            (rep.window_15mer_overlap_pct - 100.0).abs() < 1e-6,
+            "paralog-reordered Histone H2B site must achieve 100% 15-mer overlap, got {}",
+            rep.window_15mer_overlap_pct
+        );
+        assert!((rep.class_i_overlap_pct - 100.0).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

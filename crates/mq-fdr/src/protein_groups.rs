@@ -216,8 +216,7 @@ pub fn assemble_razor_protein_groups(
                 .iter()
                 .all(|&pid| arena.protein(pid).map(|m| m.is_decoy).unwrap_or(false));
         let is_contaminant = !is_decoy
-            && !majority_protein_ids.is_empty()
-            && majority_protein_ids.iter().all(|&pid| {
+            && majority_protein_ids.iter().any(|&pid| {
                 arena
                     .protein(pid)
                     .map(|m| m.is_contaminant)
@@ -259,7 +258,7 @@ pub fn assemble_razor_protein_groups(
     for g in &candidates {
         if g.is_decoy {
             decoys += 1;
-        } else if !g.is_contaminant {
+        } else {
             targets += 1;
         }
         raw_fdr.push(((decoys as f64) / (targets.max(1) as f64)).min(1.0));

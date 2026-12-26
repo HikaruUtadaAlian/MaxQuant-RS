@@ -16,7 +16,8 @@ pub use binomial::{
 };
 pub use error::AndromedaError;
 pub use fragments::{
-    generate_theoretical_ions, generate_theoretical_ions_into, resolve_entry_mod_state_into,
+    generate_theoretical_ions, generate_theoretical_ions_into,
+    generate_theoretical_ions_with_diagnostics_into, resolve_entry_mod_state_into,
     FragmentGenConfig, ResolvedModState, TheoreticalIons,
 };
 pub use index_search::{search_spectra_bruteforce, search_spectra_indexed, RawPsmHit};

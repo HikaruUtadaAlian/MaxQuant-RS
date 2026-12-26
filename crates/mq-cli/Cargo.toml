@@ -3,6 +3,7 @@ name = "mq-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "mq_cli"
@@ -28,7 +29,6 @@ clap.workspace = true
 itoa.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
-ryu.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

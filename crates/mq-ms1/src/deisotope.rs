@@ -317,6 +317,44 @@ pub fn try_deisotope_ms2_to_peaklist(
     ))
 }
 
+/// Deisotopes an MS2 `MsScan`, surgically removing configured isobaric reporter ion peaks
+/// (`target_mz` and `target_mz + ISOTOPE_DIFF` within `±exclusion_half_da`) while preserving
+/// nearby diagnostic ions (such as `acK*` at `126.09134 Da`) and low-mass `y_1` / `a_2` ions.
+pub fn deisotope_ms2_excluding_reporters(
+    scan: &MsScan,
+    params: &MsmsAnalyzerParams,
+    reporter_target_mzs: &[f64],
+    exclusion_half_da: f64,
+) -> PreparedMs2Spectrum {
+    if reporter_target_mzs.is_empty() || !(exclusion_half_da.is_finite() && exclusion_half_da > 0.0)
+    {
+        return deisotope_ms2_to_peaklist(scan, params, None);
+    }
+
+    let is_reporter_peak = |mz: f64| -> bool {
+        reporter_target_mzs.iter().any(|&rep_mz| {
+            (mz - rep_mz).abs() <= exclusion_half_da
+                || (mz - (rep_mz + ISOTOPE_DIFF)).abs() <= exclusion_half_da
+        })
+    };
+
+    let len = scan.mzs.len().min(scan.intensities.len());
+    let mut mzs = Vec::with_capacity(len);
+    let mut intensities = Vec::with_capacity(len);
+    for i in 0..len {
+        let mz = scan.mzs[i];
+        if !is_reporter_peak(mz) {
+            mzs.push(mz);
+            intensities.push(scan.intensities[i]);
+        }
+    }
+
+    let mut clean_scan = scan.clone();
+    clean_scan.mzs = mzs;
+    clean_scan.intensities = intensities;
+    deisotope_ms2_to_peaklist(&clean_scan, params, None)
+}
+
 /// Deisotopes an MS2 `MsScan`, shifts multiply-charged fragment envelopes to singly-charged `MH+`,
 /// removes residual precursor (`±1.5 Da`) and optional TMT/iTRAQ reporter ions (`< cutoff`), and
 /// prepares `0`-based `TopX` intensity ranks per `100 Da` interval sorted ascending by `m/z`.
@@ -412,7 +450,11 @@ fn collapse_ms2_isotopes(
     let global_max_err = errors.iter().copied().fold(0.0_f64, f64::max);
 
     let max_frag_z = if params.higher_charges {
-        precursor_charge.saturating_sub(1).max(1)
+        if precursor_charge >= 2 {
+            precursor_charge.saturating_sub(1).max(2)
+        } else {
+            1
+        }
     } else {
         1
     };
@@ -858,6 +900,96 @@ mod tests {
                 mzs_len: 2,
                 intensities_len: 1,
             })
+        );
+    }
+
+    #[test]
+    fn deisotope_ms2_shifts_z2_fragment_on_z2_precursor_when_higher_charges_enabled() {
+        // On z = 2 precursors (like Stock Scan 7611 & 4961), large y_{L-1}(2+) fragments can retain 2+ charge!
+        let z2_frag_m0 = 520.2600_f64;
+        let expected_mh_plus = (z2_frag_m0 - MASS_PROTON) * 2.0 + MASS_PROTON;
+        let scan = MsScan {
+            scan_number: ScanNumber(7611),
+            ms_level: MsLevel::Ms2,
+            rt_min: 22.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            is_centroided: true,
+            precursor_mz: Some(700.3500),
+            precursor_charge: Some(2),
+            precursor_intensity: 200_000.0,
+            isolation_window: None,
+            inv_k0: None,
+            mzs: vec![z2_frag_m0, z2_frag_m0 + ISOTOPE_DIFF / 2.0],
+            intensities: vec![12_000.0, 6_000.0],
+        };
+        let params = MsmsAnalyzerParams::default_ftms();
+        let prep = deisotope_ms2_to_peaklist(&scan, &params, None);
+        assert_eq!(prep.mzs.len(), 1);
+        assert!(
+            (prep.mzs[0] - expected_mh_plus).abs() < 1e-6,
+            "expected z=2 fragment on z=2 precursor to shift to MH+ {expected_mh_plus}, got {}",
+            prep.mzs[0]
+        );
+    }
+
+    #[test]
+    fn deisotope_ms2_excluding_reporters_strips_tmt_channels_and_preserves_ack_diagnostic_ion() {
+        // Real Scan 9775 pattern: acK* at 126.09124, TMT6-126..131 + C13 132.1415, y1(P) at 116.0707
+        let reporters = [
+            126.127726, 127.124761, 128.134436, 129.131471, 130.141145, 131.138180,
+        ];
+        let scan = MsScan {
+            scan_number: ScanNumber(9775),
+            ms_level: MsLevel::Ms2,
+            rt_min: 30.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            is_centroided: true,
+            precursor_mz: Some(732.3851),
+            precursor_charge: Some(3),
+            precursor_intensity: 500_000.0,
+            isolation_window: None,
+            inv_k0: None,
+            mzs: vec![
+                116.07066, // y1(P) - preserve
+                126.09124, // acK* diagnostic - preserve!
+                126.12760, // TMT6-126 - strip
+                127.12450, // TMT6-127 - strip
+                131.13788, // TMT6-131 - strip
+                132.10190, // y1(I/L) - preserve!
+                132.14150, // TMT6-131 C13 - strip
+                143.11790, // acK immonium - preserve
+            ],
+            intensities: vec![
+                15_000.0, 29_210.0, 335_000.0, 325_000.0, 432_000.0, 18_000.0, 25_000.0, 22_000.0,
+            ],
+        };
+        let mut params = MsmsAnalyzerParams::default_ftms();
+        params.topx = 12;
+        let prep = deisotope_ms2_excluding_reporters(&scan, &params, &reporters, 0.015);
+        assert!(
+            prep.mzs.iter().any(|&m| (m - 126.09124).abs() < 1e-4),
+            "acK* diagnostic ion 126.09124 must be preserved, got {:?}",
+            prep.mzs
+        );
+        assert!(
+            prep.mzs.iter().any(|&m| (m - 116.07066).abs() < 1e-4),
+            "low-mass y1(P) 116.07066 must be preserved"
+        );
+        assert!(
+            prep.mzs.iter().any(|&m| (m - 132.10190).abs() < 1e-4),
+            "y1(I/L) 132.10190 must be preserved"
+        );
+        assert!(
+            !prep.mzs.iter().any(|&m| (m - 126.12760).abs() < 1e-3),
+            "TMT6-126 reporter peak must be excluded, got {:?}",
+            prep.mzs
+        );
+        assert!(
+            !prep.mzs.iter().any(|&m| (m - 132.14150).abs() < 1e-3),
+            "TMT6-131 C13 peak must be excluded, got {:?}",
+            prep.mzs
         );
     }
 }

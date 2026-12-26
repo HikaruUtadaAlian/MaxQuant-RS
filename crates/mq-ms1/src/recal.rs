@@ -228,6 +228,26 @@ impl MassRecalibrator {
     }
 }
 
+/// Computes Cox & Mann 2008 (`doMassFiltering`) post-calibration MAD-derived precursor `ppm` window
+/// (`4.2 * 1.4826 * median(|ppm|)` clamped to `[2.2, default_max_ppm]`), falling back to `default_max_ppm`
+/// when `< 40` high-confidence anchor peptides are available.
+pub fn adaptive_calibrated_ppm_cutoff(anchor_abs_ppms: &[f64], default_max_ppm: f64) -> f64 {
+    if anchor_abs_ppms.len() < 40 || default_max_ppm <= 2.2 {
+        return default_max_ppm;
+    }
+    let mut clean: Vec<f64> = anchor_abs_ppms
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .collect();
+    if clean.len() < 40 {
+        return default_max_ppm;
+    }
+    let med = unweighted_median(&mut clean);
+    let sigma = 1.4826 * med;
+    (4.2 * sigma).clamp(2.2, default_max_ppm)
+}
+
 fn build_quantile_knot_abscissas(values: &[f64], target_knots: usize) -> Vec<f64> {
     if values.len() < 2 || target_knots < 2 {
         return Vec::new();
@@ -549,5 +569,22 @@ mod tests {
         let (before, after) = small_recal.median_abs_ppm_before_after(&small);
         assert!(before > 5.8);
         assert!(after < 0.15);
+    }
+
+    #[test]
+    fn adaptive_calibrated_ppm_cutoff_tightens_window_from_mad_and_preserves_small_samples() {
+        // Small sample (<40 anchors) must fall back to default_max_ppm (4.5)
+        let small: Vec<f64> = (0..20).map(|i| f64::from(i) * 0.02).collect();
+        assert_eq!(adaptive_calibrated_ppm_cutoff(&small, 4.5), 4.5);
+
+        // Real Orbitrap distribution (median |ppm| ~ 0.38 ppm -> sigma ~ 0.56 ppm -> 4.2*sigma ~ 2.36 ppm,
+        // rejecting 2.93 ppm and 3.68 ppm decoy outliers!)
+        let mut anchors: Vec<f64> = (0..100).map(|i| (f64::from(i) / 99.0) * 0.76).collect();
+        anchors.push(3.8); // outlier does not perturb median
+        let cut = adaptive_calibrated_ppm_cutoff(&anchors, 4.5);
+        assert!(
+            (2.2..=2.6).contains(&cut),
+            "expected ~2.36 ppm individualized cutoff, got {cut}"
+        );
     }
 }

@@ -133,6 +133,20 @@ impl ProteinArena {
         include_contaminants: bool,
         decoy_special_aas: Option<&[u8]>,
     ) -> Result<Self, CoreError> {
+        Self::from_fasta_configs_with_contaminants_path(
+            configs,
+            include_contaminants,
+            None,
+            decoy_special_aas,
+        )
+    }
+
+    pub fn from_fasta_configs_with_contaminants_path(
+        configs: &[FastaFileConfig],
+        include_contaminants: bool,
+        contaminants_fasta_path: Option<&Path>,
+        decoy_special_aas: Option<&[u8]>,
+    ) -> Result<Self, CoreError> {
         let mut arena = Self::default();
         let mut seen_accessions = FxHashSet::default();
 
@@ -148,6 +162,16 @@ impl ProteinArena {
                 source,
             })?;
             arena.append_fasta_records(&content, id_regex.as_ref(), &mut seen_accessions)?;
+        }
+
+        if include_contaminants {
+            if let Some(cpath) = contaminants_fasta_path {
+                if cpath.is_file() {
+                    if let Ok(c_text) = fs::read_to_string(cpath) {
+                        arena.append_contaminant_fasta_str(&c_text, &mut seen_accessions);
+                    }
+                }
+            }
         }
 
         arena.finalize_contaminants_and_decoys(
@@ -241,6 +265,75 @@ impl ProteinArena {
             is_decoy,
             is_contaminant,
         });
+    }
+
+    fn append_contaminant_fasta_str(
+        &mut self,
+        fasta_text: &str,
+        seen_accessions: &mut FxHashSet<String>,
+    ) {
+        let clean = fasta_text.trim_start_matches('\u{feff}');
+        let mut cur_hdr: Option<String> = None;
+        let mut cur_offset = 0_usize;
+
+        let commit_con =
+            |arena: &mut Self, hdr: String, offset: usize, seen: &mut FxHashSet<String>| {
+                let len = arena.seq_bytes.len().saturating_sub(offset);
+                if len == 0 {
+                    return;
+                }
+                let raw_acc = extract_accession(&hdr, None);
+                let acc = if raw_acc.starts_with("CON__") {
+                    raw_acc
+                } else {
+                    format!("CON__{raw_acc}")
+                };
+                if seen.contains(&acc) {
+                    arena.seq_bytes.truncate(offset);
+                    return;
+                }
+                let gene_name = extract_gene_name(&hdr);
+                let full_hdr = if hdr.starts_with("CON__") {
+                    hdr
+                } else {
+                    format!("{acc} {hdr}")
+                };
+                seen.insert(acc.clone());
+                let id = ProteinId(arena.proteins.len() as u32);
+                arena.proteins.push(ProteinMeta {
+                    id,
+                    accession: acc,
+                    gene_name,
+                    header: full_hdr,
+                    offset: offset as u32,
+                    len: len as u32,
+                    is_decoy: false,
+                    is_contaminant: true,
+                });
+            };
+
+        for raw_line in clean.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with(';') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('>') {
+                if let Some(prev) = cur_hdr.take() {
+                    commit_con(self, prev, cur_offset, seen_accessions);
+                }
+                cur_hdr = Some(rest.trim().to_string());
+                cur_offset = self.seq_bytes.len();
+            } else if cur_hdr.is_some() {
+                for b in line.bytes() {
+                    if b.is_ascii_alphabetic() {
+                        self.seq_bytes.push(b.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+        if let Some(last) = cur_hdr.take() {
+            commit_con(self, last, cur_offset, seen_accessions);
+        }
     }
 
     fn finalize_contaminants_and_decoys(
@@ -484,5 +577,45 @@ MKACDR
         let win_last = arena.sequence_window_31(ProteinId(0), 19);
         assert_eq!(&win_last, b"DKPEFGHRXYZACDEF_______________");
         assert_eq!(win_last[15], b'F');
+    }
+
+    #[test]
+    fn from_fasta_configs_with_contaminants_path_loads_external_contaminants_with_con_prefix() {
+        let dir = std::env::temp_dir().join("mq_core_ext_con_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target_f = dir.join("target.fasta");
+        let con_f = dir.join("contaminants.fasta");
+        fs::write(&target_f, ">sp|P00001|T1_HUMAN Test\nMPEPTIDEKR\n").unwrap();
+        fs::write(
+            &con_f,
+            ">P02768|ALBU_HUMAN Serum albumin GN=ALB\nMKWVTFISLLFLFSSAYSR\n",
+        )
+        .unwrap();
+
+        let cfg = FastaFileConfig {
+            path: target_f,
+            identifier_parse_rule: r">.*\|(.*)\|".to_string(),
+            description_parse_rule: String::new(),
+        };
+        let arena = ProteinArena::from_fasta_configs_with_contaminants_path(
+            &[cfg],
+            true,
+            Some(&con_f),
+            Some(b"KR"),
+        )
+        .unwrap();
+
+        assert!(arena
+            .entries()
+            .iter()
+            .any(|p| p.accession.starts_with("CON__P02768") && p.is_contaminant && !p.is_decoy));
+        assert!(arena
+            .entries()
+            .iter()
+            .any(|p| p.accession.starts_with("REV__CON__P02768")
+                && p.is_contaminant
+                && p.is_decoy));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

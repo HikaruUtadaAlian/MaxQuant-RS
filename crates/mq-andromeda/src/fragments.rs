@@ -1,6 +1,6 @@
 use mq_core::chem::{
-    aa_monoisotopic_mass, C_ION_OFFSET, MASS_AMMONIA, MASS_PROTON, MASS_WATER, NORMAL_C_TERMINUS,
-    NORMAL_N_TERMINUS, Z_DOT_ION_OFFSET,
+    aa_monoisotopic_mass, C_ION_OFFSET, MASS_AMMONIA, MASS_C, MASS_O, MASS_PROTON, MASS_WATER,
+    NORMAL_C_TERMINUS, NORMAL_N_TERMINUS, Z_DOT_ION_OFFSET,
 };
 use mq_core::digest::{MOD_POS_CTERM, MOD_POS_NTERM};
 use mq_core::{
@@ -29,6 +29,14 @@ impl TheoreticalIons {
     }
 
     #[inline]
+    fn push_primary_2plus(&mut self, mz: f64) {
+        if mz > 0.0 {
+            self.mzs.push(mz);
+            self.dependent_parent.push(-2);
+        }
+    }
+
+    #[inline]
     fn push_dependent(&mut self, mz: f64, parent_idx: i16) {
         if mz > 0.0 {
             self.mzs.push(mz);
@@ -38,13 +46,14 @@ impl TheoreticalIons {
 }
 
 /// Reusable buffer holding effective per-residue and terminal mass shifts plus
-/// modification-dependent neutral losses for a `ModPeptideEntry`.
+/// modification-dependent neutral losses and protonated diagnostic ion `m/z`s for a `ModPeptideEntry`.
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedModState {
     pub res_deltas: Vec<f64>,
     pub nterm_delta: f64,
     pub cterm_delta: f64,
     pub dep_losses: Vec<(usize, f64)>,
+    pub diagnostic_mzs: Vec<f64>,
 }
 
 impl ResolvedModState {
@@ -54,6 +63,17 @@ impl ResolvedModState {
         self.nterm_delta = 0.0;
         self.cterm_delta = 0.0;
         self.dep_losses.clear();
+        self.diagnostic_mzs.clear();
+    }
+}
+
+#[inline]
+fn push_unique_diag_mz(out: &mut Vec<f64>, diag_neutral: f64) {
+    if diag_neutral > 0.0 {
+        let mz = diag_neutral + MASS_PROTON;
+        if !out.iter().any(|&x| (x - mz).abs() < 1e-6) {
+            out.push(mz);
+        }
     }
 }
 
@@ -88,15 +108,23 @@ pub fn resolve_entry_mod_state_into(
             if fmod.matches_nterm(pep.can_be_protein_nterm, first_aa) {
                 out.nterm_delta += fmod.delta_mass;
                 nterm_fixed = true;
+                for &d in &fmod.diagnostic_ions {
+                    push_unique_diag_mz(&mut out.diagnostic_mzs, d);
+                }
             }
         } else if fmod.is_cterm_mod() {
             if fmod.matches_cterm(pep.can_be_protein_cterm, last_aa) {
                 out.cterm_delta += fmod.delta_mass;
                 cterm_fixed = true;
+                for &d in &fmod.diagnostic_ions {
+                    push_unique_diag_mz(&mut out.diagnostic_mzs, d);
+                }
             }
         } else {
+            let mut any_hit = false;
             for (i, &aa) in seq.iter().enumerate() {
                 if fmod.matches_residue(aa, i, len) {
+                    any_hit = true;
                     out.res_deltas[i] += fmod.delta_mass;
                     if i < res_fixed.len() {
                         res_fixed[i] = true;
@@ -106,6 +134,11 @@ pub fn resolve_entry_mod_state_into(
                             out.dep_losses.push((i, nl));
                         }
                     }
+                }
+            }
+            if any_hit {
+                for &d in &fmod.diagnostic_ions {
+                    push_unique_diag_mz(&mut out.diagnostic_mzs, d);
                 }
             }
         }
@@ -138,10 +171,16 @@ pub fn resolve_entry_mod_state_into(
         if placement.pos == MOD_POS_NTERM {
             if !nterm_fixed {
                 out.nterm_delta = vmod.delta_mass;
+                for &d in &vmod.diagnostic_ions {
+                    push_unique_diag_mz(&mut out.diagnostic_mzs, d);
+                }
             }
         } else if placement.pos == MOD_POS_CTERM {
             if !cterm_fixed {
                 out.cterm_delta = vmod.delta_mass;
+                for &d in &vmod.diagnostic_ions {
+                    push_unique_diag_mz(&mut out.diagnostic_mzs, d);
+                }
             }
         } else {
             let idx = placement.pos as usize;
@@ -151,6 +190,9 @@ pub fn resolve_entry_mod_state_into(
                     if nl > 0.0 {
                         out.dep_losses.push((idx, nl));
                     }
+                }
+                for &d in &vmod.diagnostic_ions {
+                    push_unique_diag_mz(&mut out.diagnostic_mzs, d);
                 }
             }
         }
@@ -165,6 +207,7 @@ pub struct FragmentGenConfig {
     pub ammonia_loss: bool,
     pub dependent_losses: bool,
     pub ms2_deisotoped_to_mh_plus: bool,
+    pub use_a2_instead_of_b1: bool,
 }
 
 impl Default for FragmentGenConfig {
@@ -176,6 +219,7 @@ impl Default for FragmentGenConfig {
             ammonia_loss: true,
             dependent_losses: true,
             ms2_deisotoped_to_mh_plus: true,
+            use_a2_instead_of_b1: false,
         }
     }
 }
@@ -196,6 +240,29 @@ pub fn generate_theoretical_ions_into(
     nterm_delta: f64,
     cterm_delta: f64,
     dep_losses: &[(usize, f64)],
+    cfg: FragmentGenConfig,
+    out: &mut TheoreticalIons,
+) {
+    generate_theoretical_ions_with_diagnostics_into(
+        seq,
+        res_deltas,
+        nterm_delta,
+        cterm_delta,
+        dep_losses,
+        &[],
+        cfg,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_theoretical_ions_with_diagnostics_into(
+    seq: &[u8],
+    res_deltas: &[f64],
+    nterm_delta: f64,
+    cterm_delta: f64,
+    dep_losses: &[(usize, f64)],
+    diagnostic_mzs: &[f64],
     cfg: FragmentGenConfig,
     out: &mut TheoreticalIons,
 ) {
@@ -220,7 +287,7 @@ pub fn generate_theoretical_ions_into(
                     prefix_sum + nterm_delta + NORMAL_N_TERMINUS + C_ION_OFFSET + MASS_PROTON;
                 out.push_primary(c_1plus);
                 if emit_2plus {
-                    out.push_primary((c_1plus + MASS_PROTON) * 0.5);
+                    out.push_primary_2plus((c_1plus + MASS_PROTON) * 0.5);
                 }
             }
 
@@ -235,21 +302,23 @@ pub fn generate_theoretical_ions_into(
                     suffix_sum + cterm_delta + NORMAL_C_TERMINUS + Z_DOT_ION_OFFSET + MASS_PROTON;
                 out.push_primary(zdot_1plus);
                 if emit_2plus {
-                    out.push_primary((zdot_1plus + MASS_PROTON) * 0.5);
+                    out.push_primary_2plus((zdot_1plus + MASS_PROTON) * 0.5);
                 }
             }
         }
         FragMethod::Hcd | FragMethod::Cid | FragMethod::Unknown => {
             let n_cuts = len - 1;
-            let mut stack_b_idx = [0_i16; 256];
+            let mut stack_b_idx = [-1_i16; 256];
             let mut stack_y_idx = [0_i16; 256];
             let mut stack_b_mz = [0.0_f64; 256];
             let mut stack_y_mz = [0.0_f64; 256];
             if n_cuts > stack_b_idx.len() {
                 return;
             }
+            let use_a2 = cfg.use_a2_instead_of_b1 && n_cuts >= 2;
+            let start_b = usize::from(use_a2);
 
-            // 1. Primary b_1 .. b_{L-1}
+            // 1. Primary b series (either a_2 + b_2..b_{L-1} in Andromeda HCD mode, or b_1..b_{L-1})
             let mut prefix_sum = 0.0_f64;
             for i in 0..n_cuts {
                 let Some(aa_m) = aa_monoisotopic_mass(seq[i]) else {
@@ -257,7 +326,16 @@ pub fn generate_theoretical_ions_into(
                     return;
                 };
                 prefix_sum += aa_m + res_deltas[i];
+                if use_a2 && i == 0 {
+                    continue;
+                }
                 let b_1plus = prefix_sum + nterm_delta + MASS_PROTON;
+                if use_a2 && i == 1 {
+                    let a2_1plus = b_1plus - (MASS_C + MASS_O);
+                    if a2_1plus > 0.0 {
+                        out.push_primary(a2_1plus);
+                    }
+                }
                 let p_idx = out.push_primary(b_1plus);
                 stack_b_idx[i] = p_idx;
                 stack_b_mz[i] = b_1plus;
@@ -277,28 +355,38 @@ pub fn generate_theoretical_ions_into(
                 stack_y_mz[y_ord] = y_1plus;
             }
 
-            // 3. Optional 2+ primary ions (when MS2 was not deisotoped to MH+ and precursor z >= 3)
+            // 3. Optional 2+ primary ions (`b_2..b_{L-1}(2+)` and `y_2..y_{L-1}(2+)` when HigherCharges = true)
             if emit_2plus {
-                for &b_mz in &stack_b_mz[..n_cuts] {
-                    out.push_primary((b_mz + MASS_PROTON) * 0.5);
+                let start_2p = if n_cuts >= 2 { 1 } else { 0 };
+                for &b_mz in &stack_b_mz[start_2p.max(start_b)..n_cuts] {
+                    out.push_primary_2plus((b_mz + MASS_PROTON) * 0.5);
                 }
-                for &y_mz in &stack_y_mz[..n_cuts] {
-                    out.push_primary((y_mz + MASS_PROTON) * 0.5);
+                for &y_mz in &stack_y_mz[start_2p..n_cuts] {
+                    out.push_primary_2plus((y_mz + MASS_PROTON) * 0.5);
                 }
             }
 
-            // 4. Water, ammonia, and modification-dependent neutral losses gated on parent backbone match
+            // 4. Modification diagnostic ions (primary ions, e.g. acK* 126.09134, acK 143.11789)
+            for &diag_mz in diagnostic_mzs {
+                if diag_mz > 0.0 {
+                    out.push_primary(diag_mz);
+                }
+            }
+
+            // 5. Water, ammonia, and modification-dependent neutral losses gated on parent backbone match
             if cfg.water_loss || cfg.ammonia_loss {
                 let mut b_has_h2o = false;
                 let mut b_has_nh3 = false;
                 for i in 0..n_cuts {
                     b_has_h2o |= has_water_loss_aa(seq[i]);
                     b_has_nh3 |= has_ammonia_loss_aa(seq[i]);
-                    if cfg.water_loss && b_has_h2o {
-                        out.push_dependent(stack_b_mz[i] - MASS_WATER, stack_b_idx[i]);
-                    }
-                    if cfg.ammonia_loss && b_has_nh3 {
-                        out.push_dependent(stack_b_mz[i] - MASS_AMMONIA, stack_b_idx[i]);
+                    if i >= start_b {
+                        if cfg.water_loss && b_has_h2o {
+                            out.push_dependent(stack_b_mz[i] - MASS_WATER, stack_b_idx[i]);
+                        }
+                        if cfg.ammonia_loss && b_has_nh3 {
+                            out.push_dependent(stack_b_mz[i] - MASS_AMMONIA, stack_b_idx[i]);
+                        }
                     }
                 }
 
@@ -321,8 +409,8 @@ pub fn generate_theoretical_ions_into(
                     if loss_da <= 0.0 || res_pos >= len {
                         continue;
                     }
-                    // Every b_{i+1} with i >= res_pos includes residue `res_pos`
-                    for i in res_pos..n_cuts {
+                    // Every emitted b_{i+1} with i >= res_pos.max(start_b) includes residue `res_pos`
+                    for i in res_pos.max(start_b)..n_cuts {
                         out.push_dependent(stack_b_mz[i] - loss_da, stack_b_idx[i]);
                     }
                     // Every y_{L - j} with j <= res_pos (j in 1..=res_pos) includes residue `res_pos`
@@ -416,6 +504,7 @@ mod tests {
                 ammonia_loss: true,
                 dependent_losses: true,
                 ms2_deisotoped_to_mh_plus: false,
+                use_a2_instead_of_b1: false,
             },
         );
         // Should contain primary ions (dependent_parent == -1) AND dependent losses (dependent_parent >= 0)
@@ -435,9 +524,127 @@ mod tests {
                 ammonia_loss: false,
                 dependent_losses: false,
                 ms2_deisotoped_to_mh_plus: true,
+                use_a2_instead_of_b1: false,
             },
         );
         // 4 cleavage sites -> 4 c ions + 4 z_dot ions = 8 primary ions
         assert_eq!(etd_ions.mzs.len(), 8);
+    }
+
+    #[test]
+    fn andromeda_search_uses_a2_instead_of_b1_and_matches_protonated_kac_diagnostic_ions() {
+        use crate::index_search::{search_spectra_bruteforce, search_spectra_indexed};
+        use mq_core::chem::{aa_monoisotopic_mass, neutral_mass_to_mz, MASS_C, MASS_O};
+        use mq_core::{MsmsAnalyzerParams, ScanNumber};
+        use mq_io::MassAnalyzer;
+        use mq_ms1::PreparedMs2Spectrum;
+
+        let fasta = ">sp|P12997|TEST_HUMAN Diagnostic a2 vs b1\nMSDKPDLR\n";
+        let arena = ProteinArena::from_fasta_str(fasta, None, false, Some(b"KR")).expect("arena");
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<modifications>
+   <modification title="Acetyl (K)" composition="H(2) C(2) O">
+      <position>notCterm</position>
+      <modification_site site="K">
+         <diagnostic_collection>
+            <diagnostic name="acK*" composition="C(7) H(11) O N" />
+            <diagnostic name="acK" composition="C(7) H(14) O N(2)" />
+         </diagnostic_collection>
+      </modification_site>
+   </modification>
+</modifications>"#;
+        let reg = ModificationRegistry::from_xml_str(xml).expect("xml reg");
+        let kac = reg.get_by_title("Acetyl (K)").expect("kac").clone();
+        let params = DigestAndModParams {
+            max_missed_cleavages: 1,
+            min_peptide_len: 6,
+            variable_mods: vec![kac.clone()],
+            ..DigestAndModParams::default()
+        };
+        let db = DatabaseIndex::build(&arena, &params);
+        let entry = db
+            .entries
+            .iter()
+            .find(|e| db.peptide_sequence(&arena, e.peptide_id) == b"SDKPDLR" && e.mod_len == 1)
+            .expect("SDK(ac)PDLR");
+
+        // Compute exact b_1(S), b_2(SD), a_2(SD) = b_2 - CO, and protonated acK* / acK diagnostic ions
+        let s_mass = aa_monoisotopic_mass(b'S').expect("S");
+        let d_mass = aa_monoisotopic_mass(b'D').expect("D");
+        let b1_mz = s_mass + MASS_PROTON;
+        let b2_mz = s_mass + d_mass + MASS_PROTON;
+        let a2_mz = b2_mz - (MASS_C + MASS_O);
+        let ack_star_mz = kac.diagnostic_ions[0] + MASS_PROTON; // 126.091340
+        let ack_immonium_mz = kac.diagnostic_ions[1] + MASS_PROTON; // 143.117890
+                                                                    // y_1 (R):
+        let r_mass = aa_monoisotopic_mass(b'R').expect("R");
+        let y1_mz = r_mass + MASS_WATER + MASS_PROTON;
+
+        let mut mzs_a2_diag = vec![ack_star_mz, ack_immonium_mz, a2_mz, y1_mz];
+        mzs_a2_diag.sort_by(f64::total_cmp);
+        let spec_a2_diag = PreparedMs2Spectrum {
+            scan_number: ScanNumber(1),
+            rt_min: 10.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            precursor_mz: neutral_mass_to_mz(entry.neutral_mass, 2),
+            precursor_charge: 2,
+            precursor_neutral_mass: entry.neutral_mass,
+            precursor_intensity: 1e6,
+            inv_k0: None,
+            mzs: mzs_a2_diag,
+            intensities: vec![50_000.0; 4],
+            topx_ranks: vec![0, 1, 2, 0],
+        };
+
+        let mut mzs_bogus_b1 = vec![b1_mz, y1_mz];
+        mzs_bogus_b1.sort_by(f64::total_cmp);
+        let spec_bogus_b1 = PreparedMs2Spectrum {
+            mzs: mzs_bogus_b1,
+            intensities: vec![50_000.0; 2],
+            topx_ranks: vec![0, 0],
+            ..spec_a2_diag.clone()
+        };
+
+        // Also verify that when HigherCharges = True, a singlet y_6(2+) peak (D K(ac) P D L R, 2+)
+        // on a z = 3 precursor IS matched even when is_deisotoped_mh = true (matching Stock Andromeda)!
+        let y6_1plus = entry.neutral_mass - s_mass + MASS_PROTON;
+        let y6_2plus = (y6_1plus + MASS_PROTON) * 0.5;
+        let mut mzs_with_y6_2p = vec![ack_star_mz, ack_immonium_mz, a2_mz, y1_mz, y6_2plus];
+        mzs_with_y6_2p.sort_by(f64::total_cmp);
+        let spec_with_2plus = PreparedMs2Spectrum {
+            precursor_mz: neutral_mass_to_mz(entry.neutral_mass, 3),
+            precursor_charge: 3,
+            mzs: mzs_with_y6_2p,
+            intensities: vec![50_000.0; 5],
+            topx_ranks: vec![0, 1, 2, 0, 0],
+            ..spec_a2_diag.clone()
+        };
+
+        let ms2_params = MsmsAnalyzerParams::default_ftms();
+        let specs = [spec_a2_diag, spec_bogus_b1, spec_with_2plus];
+        let hits_ix =
+            search_spectra_indexed(&db, &arena, &params, &reg, &specs, 5.0, &ms2_params, true);
+        let hits_bf =
+            search_spectra_bruteforce(&db, &arena, &params, &reg, &specs, 5.0, &ms2_params, true);
+        assert_eq!(hits_ix, hits_bf);
+        let hit_a2 = hits_ix[0].expect("hit on a2+diag spectrum");
+        let hit_b1 = hits_ix[1].expect("hit on y1+b1 spectrum");
+        let hit_2p = hits_ix[2].expect("hit on 2+ spectrum");
+        assert_eq!(
+            hit_a2.matched_peaks, 4,
+            "Andromeda search must match a_2 + acK* + acK + y_1 (4 peaks), got {}",
+            hit_a2.matched_peaks
+        );
+        assert_eq!(
+            hit_b1.matched_peaks, 1,
+            "Andromeda search must skip unstable b_1 and match only y_1 (1 peak), got {}",
+            hit_b1.matched_peaks
+        );
+        assert_eq!(
+            hit_2p.matched_peaks, 5,
+            "Andromeda search with HigherCharges=true must also match singlet y_6(2+) on z=2 precursor (5 peaks), got {}",
+            hit_2p.matched_peaks
+        );
     }
 }

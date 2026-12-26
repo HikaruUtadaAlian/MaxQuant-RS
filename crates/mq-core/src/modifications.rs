@@ -170,7 +170,7 @@ impl ModificationRegistry {
             ModPosition::Anywhere,
             b"K",
             &[],
-            &[],
+            &["C(7) H(11) O N", "C(7) H(14) O N(2)"],
         );
         reg.insert_builtin(
             "Deamidation (NQ)",

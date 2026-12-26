@@ -3,9 +3,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use mq_andromeda::{
-    generate_theoretical_ions, localize_entry_ptm_sites, resolve_entry_mod_state_into,
-    search_spectra_bruteforce, search_spectra_indexed, FragmentGenConfig, RawPsmHit,
-    ResolvedModState,
+    generate_theoretical_ions_with_diagnostics_into, localize_entry_ptm_sites,
+    resolve_entry_mod_state_into, search_spectra_bruteforce, search_spectra_indexed,
+    FragmentGenConfig, RawPsmHit, ResolvedModState, TheoreticalIons,
 };
 use mq_core::chem::neutral_mass_to_mz;
 use mq_core::{
@@ -18,8 +18,9 @@ use mq_fdr::{
 };
 use mq_io::{read_apl_path, read_run_auto, MassAnalyzer, MsLevel, MsScan};
 use mq_ms1::{
-    deisotope_ms2_to_peaklist, detect_ms1_features_3d, prepared_ms2_from_apl, CalPoint,
-    MassRecalibrator, Ms1FeatureMap, PrecursorCandidate, PreparedMs2Spectrum,
+    adaptive_calibrated_ppm_cutoff, deisotope_ms2_to_peaklist, detect_ms1_features_3d,
+    prepared_ms2_from_apl, CalPoint, MassRecalibrator, Ms1FeatureMap, PrecursorCandidate,
+    PreparedMs2Spectrum,
 };
 use mq_quant::{
     assign_psm_ms1_intensities, extract_and_correct_reporters, match_between_runs_matrix,
@@ -163,6 +164,24 @@ fn build_first_and_main_params(
     Ok((first_params, main_params))
 }
 
+fn discover_contaminants_fasta(mods_xml: Option<&Path>, mqpar_path: &Path) -> Option<PathBuf> {
+    if let Some(p) = mods_xml {
+        if let Some(parent) = p.parent() {
+            let cand = parent.join("contaminants.fasta");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(parent) = mqpar_path.parent() {
+        let cand = parent.join("contaminants.fasta");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 pub fn inspect_database(mqpar_path: &Path, mods_xml: Option<&Path>) -> Result<DbInspectReport> {
     let reg = load_registry(mods_xml, mqpar_path)?;
     let mut mqpar = MqPar::from_xml_path(mqpar_path)?;
@@ -173,9 +192,11 @@ pub fn inspect_database(mqpar_path: &Path, mods_xml: Option<&Path>) -> Result<Db
     } else {
         Some(mqpar.special_aas.as_bytes())
     };
-    let arena = ProteinArena::from_fasta_configs(
+    let con_path = discover_contaminants_fasta(mods_xml, mqpar_path);
+    let arena = ProteinArena::from_fasta_configs_with_contaminants_path(
         &mqpar.fasta_files,
         mqpar.include_contaminants,
+        con_path.as_deref(),
         decoy_aas,
     )?;
     let (_, main_params) = build_first_and_main_params(&mqpar, &reg)?;
@@ -237,6 +258,7 @@ struct PreparedRunData {
     run_name: String,
     feature_map: Ms1FeatureMap,
     primary_spectra: Vec<PreparedMs2Spectrum>,
+    primary_orig_scan_idx: Vec<usize>,
     second_peptide_candidates: Vec<Vec<PrecursorCandidate>>,
     reporters_by_scan: FxHashMap<u32, ReporterQuant>,
 }
@@ -331,7 +353,6 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
         pg.lcms_run_type,
         LcmsRunType::ReporterIonMs2 | LcmsRunType::ReporterIonMs3
     ) && !pg.isobaric_labels.is_empty();
-    let tmt_cutoff_mz = if is_reporter_mode { Some(136.0) } else { None };
 
     let combined_dir = determine_combined_dir(
         &mqpar,
@@ -346,9 +367,14 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
     } else {
         Some(mqpar.special_aas.as_bytes())
     };
-    let arena =
-        ProteinArena::from_fasta_configs(&mqpar.fasta_files, mqpar.include_contaminants, decoy_aas)
-            .context("failed to build ProteinArena from FASTA configuration")?;
+    let con_path = discover_contaminants_fasta(opts.modifications_xml.as_deref(), &opts.mqpar_path);
+    let arena = ProteinArena::from_fasta_configs_with_contaminants_path(
+        &mqpar.fasta_files,
+        mqpar.include_contaminants,
+        con_path.as_deref(),
+        decoy_aas,
+    )
+    .context("failed to build ProteinArena from FASTA configuration")?;
 
     let (first_params, main_params) = build_first_and_main_params(&mqpar, &reg)?;
     let first_db = DatabaseIndex::build(&arena, &first_params);
@@ -414,6 +440,7 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
                     run_name,
                     feature_map: Ms1FeatureMap::default(),
                     primary_spectra,
+                    primary_orig_scan_idx: (0..n_sp).collect(),
                     second_peptide_candidates: vec![Vec::new(); n_sp],
                     reporters_by_scan: FxHashMap::default(),
                 });
@@ -431,20 +458,22 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
 
             let mut reporters_by_scan = FxHashMap::default();
             if is_reporter_mode {
-                let rep_tol = Tolerance::ppm(20.0);
+                let rep_tol = Tolerance::ppm(25.0);
                 for s in &ms2_scans {
                     let rq = extract_and_correct_reporters(s, &pg.isobaric_labels, rep_tol);
                     reporters_by_scan.insert(s.scan_number.0, rq);
                 }
             }
 
-            let per_ms2: Vec<(PreparedMs2Spectrum, Vec<PrecursorCandidate>)> = ms2_scans
+            let per_ms2: Vec<(PreparedMs2Spectrum, bool, Vec<PrecursorCandidate>)> = ms2_scans
                 .par_iter()
                 .map(|scan| {
                     let ms2_p = msms_params_for(scan.analyzer, &mqpar.msms_params);
-                    let mut prep = deisotope_ms2_to_peaklist(scan, ms2_p, tmt_cutoff_mz);
+                    let mut prep = deisotope_ms2_to_peaklist(scan, ms2_p, None);
                     let (refined, second_cands) =
                         feature_map.refine_and_find_second_peptides(scan, None);
+                    let unknown_unrefined_charge =
+                        scan.precursor_charge.filter(|&z| z > 0).is_none() && refined.is_none();
                     if let Some((ref_mz, ref_z, ref_int)) = refined {
                         prep = prep.with_precursor(
                             ref_mz,
@@ -460,14 +489,24 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
                             },
                         );
                     }
-                    (prep, second_cands)
+                    (prep, unknown_unrefined_charge, second_cands)
                 })
                 .collect();
 
             let mut primary_spectra = Vec::with_capacity(per_ms2.len());
+            let mut primary_orig_scan_idx = Vec::with_capacity(per_ms2.len());
             let mut second_peptide_candidates = Vec::with_capacity(per_ms2.len());
-            for (p, sec) in per_ms2 {
-                primary_spectra.push(p);
+            for (orig_idx, (p, also_try_z3, sec)) in per_ms2.into_iter().enumerate() {
+                if also_try_z3 {
+                    let p_z3 = p.with_precursor(p.precursor_mz, 3, p.precursor_intensity);
+                    primary_spectra.push(p);
+                    primary_orig_scan_idx.push(orig_idx);
+                    primary_spectra.push(p_z3);
+                    primary_orig_scan_idx.push(orig_idx);
+                } else {
+                    primary_spectra.push(p);
+                    primary_orig_scan_idx.push(orig_idx);
+                }
                 second_peptide_candidates.push(sec);
             }
 
@@ -475,6 +514,7 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
                 run_name,
                 feature_map,
                 primary_spectra,
+                primary_orig_scan_idx,
                 second_peptide_candidates,
                 reporters_by_scan,
             })
@@ -570,7 +610,8 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
         .zip(recalibrated_runs.iter())
         .enumerate()
     {
-        total_ms2_spectra += recal_specs.len();
+        let n_orig_scans = run_data.second_peptide_candidates.len();
+        total_ms2_spectra += n_orig_scans;
         let main_hits = search_grouped_by_analyzer(
             &main_db,
             &arena,
@@ -582,52 +623,92 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
             opts.brute_force_verify,
         )?;
 
-        let mut second_specs: Vec<PreparedMs2Spectrum> = Vec::new();
+        // Collapse unknown-charge (z=2, z=3) pairs back to the single highest-scoring primary hit per original MS2 scan
+        let mut best_primary_per_scan: Vec<(usize, Option<RawPsmHit>)> =
+            vec![(0, None); n_orig_scans];
+        let mut seen_orig = vec![false; n_orig_scans];
         for (spec_i, hit_opt) in main_hits.into_iter().enumerate() {
+            let orig_i = run_data.primary_orig_scan_idx[spec_i];
+            if !seen_orig[orig_i] {
+                seen_orig[orig_i] = true;
+                best_primary_per_scan[orig_i] = (spec_i, hit_opt);
+            } else if let Some(new_hit) = hit_opt {
+                let replace = match best_primary_per_scan[orig_i].1 {
+                    None => true,
+                    Some(prev_hit) => new_hit.score > prev_hit.score,
+                };
+                if replace {
+                    best_primary_per_scan[orig_i] = (spec_i, Some(new_hit));
+                }
+            }
+        }
+
+        let mut second_specs: Vec<PreparedMs2Spectrum> = Vec::new();
+        let mut second_orig_scan_idx: Vec<usize> = Vec::new();
+        let mut mod_state_buf = ResolvedModState::default();
+        let mut ions_buf = TheoreticalIons::default();
+
+        for (orig_i, (spec_i, hit_opt)) in best_primary_per_scan.into_iter().enumerate() {
+            if !seen_orig[orig_i] {
+                continue;
+            }
             let spec = &recal_specs[spec_i];
+            let sec_cands = &run_data.second_peptide_candidates[orig_i];
             if let Some(hit) = hit_opt {
-                if mqpar.second_peptides && !run_data.second_peptide_candidates[spec_i].is_empty() {
+                if mqpar.second_peptides && !sec_cands.is_empty() {
                     if let Some(entry) = main_db.entries.get(hit.mod_peptide_idx as usize) {
                         let ms2_p = msms_params_for(spec.analyzer, &mqpar.msms_params);
-                        let mut mod_state = ResolvedModState::default();
                         resolve_entry_mod_state_into(
                             &main_db,
                             &arena,
                             &main_params,
                             &reg,
                             entry,
-                            &mut mod_state,
+                            &mut mod_state_buf,
                         );
                         let seq = main_db.peptide_sequence(&arena, entry.peptide_id);
-                        let ions = generate_theoretical_ions(
+                        generate_theoretical_ions_with_diagnostics_into(
                             seq,
-                            &mod_state.res_deltas,
-                            mod_state.nterm_delta,
-                            mod_state.cterm_delta,
-                            &mod_state.dep_losses,
+                            &mod_state_buf.res_deltas,
+                            mod_state_buf.nterm_delta,
+                            mod_state_buf.cterm_delta,
+                            &mod_state_buf.dep_losses,
+                            &mod_state_buf.diagnostic_mzs,
                             FragmentGenConfig {
                                 frag_method: spec.frag,
                                 precursor_charge: spec.precursor_charge,
                                 water_loss: ms2_p.water_loss,
                                 ammonia_loss: ms2_p.ammonia_loss,
                                 dependent_losses: ms2_p.dependent_losses,
-                                ms2_deisotoped_to_mh_plus: ms2_p.deisotoping,
+                                ms2_deisotoped_to_mh_plus: !ms2_p.higher_charges,
+                                use_a2_instead_of_b1: true,
                             },
+                            &mut ions_buf,
                         );
                         let residual = spec.without_matched_peaks(
-                            &ions.mzs,
+                            &ions_buf.mzs,
                             ms2_p.match_tolerance,
                             ms2_p.topx,
                             ms2_p.window_da,
                         );
                         let recal = &recalibrators[run_idx];
-                        for &(sp_mz, sp_z, sp_int) in &run_data.second_peptide_candidates[spec_i] {
+                        for &(sp_mz, sp_z, sp_int) in sec_cands.iter().take(2) {
                             let cal_sp_mz = recal.recalibrate_mz(sp_mz, spec.rt_min);
                             second_specs.push(residual.with_precursor(cal_sp_mz, sp_z, sp_int));
+                            second_orig_scan_idx.push(orig_i);
                         }
                     }
                 }
                 raw_psm_triples.push((run_idx, spec.clone(), hit));
+            } else if mqpar.second_peptides && !sec_cands.is_empty() {
+                // Primary precursor was unidentified (e.g. polymer / unsearched PTM / SILAC partner):
+                // still search co-isolated 3D MS1 features against the unsubtracted MS2 peaklist!
+                let recal = &recalibrators[run_idx];
+                for &(sp_mz, sp_z, sp_int) in sec_cands.iter().take(2) {
+                    let cal_sp_mz = recal.recalibrate_mz(sp_mz, spec.rt_min);
+                    second_specs.push(spec.with_precursor(cal_sp_mz, sp_z, sp_int));
+                    second_orig_scan_idx.push(orig_i);
+                }
             }
         }
 
@@ -642,11 +723,29 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
                 &mqpar.msms_params,
                 false,
             )?;
-            for (sp_spec, sp_hit_opt) in second_specs.into_iter().zip(sec_hits) {
+            // Emit at most 1 winning Second-Peptide hit per original MS2 scan (matching MaxQuant MULTI-SECPEP)
+            let mut best_sec_per_scan: FxHashMap<usize, (PreparedMs2Spectrum, RawPsmHit)> =
+                FxHashMap::default();
+            for ((sp_spec, sp_hit_opt), orig_i) in second_specs
+                .into_iter()
+                .zip(sec_hits)
+                .zip(second_orig_scan_idx)
+            {
                 if let Some(mut sp_hit) = sp_hit_opt {
                     sp_hit.is_second_peptide = true;
-                    raw_psm_triples.push((run_idx, sp_spec, sp_hit));
+                    let replace = best_sec_per_scan
+                        .get(&orig_i)
+                        .is_none_or(|(_, prev)| sp_hit.score > prev.score);
+                    if replace {
+                        best_sec_per_scan.insert(orig_i, (sp_spec, sp_hit));
+                    }
                 }
+            }
+            let mut sec_entries: Vec<(usize, (PreparedMs2Spectrum, RawPsmHit))> =
+                best_sec_per_scan.into_iter().collect();
+            sec_entries.sort_unstable_by_key(|e| e.0);
+            for (_, (sp_spec, sp_hit)) in sec_entries {
+                raw_psm_triples.push((run_idx, sp_spec, sp_hit));
             }
         }
     }
@@ -718,6 +817,17 @@ pub fn execute_pipeline(opts: &RunOptions) -> Result<PipelineSummary> {
             })
         })
         .collect();
+
+    let anchor_abs_ppms: Vec<f64> = psm_candidates
+        .iter()
+        .filter(|c| !c.is_decoy && c.hit.score >= 85.0 && c.hit.delta_score >= 15.0)
+        .map(|c| c.mass_error_ppm.abs())
+        .collect();
+    let calibrated_ppm_cut =
+        adaptive_calibrated_ppm_cutoff(&anchor_abs_ppms, pg.main_search_tol_ppm);
+    if calibrated_ppm_cut < pg.main_search_tol_ppm {
+        psm_candidates.retain(|c| c.mass_error_ppm.abs() <= calibrated_ppm_cut);
+    }
 
     compute_pep_and_qvalues(&mut psm_candidates);
     let validated_psms = filter_psms_by_fdr(

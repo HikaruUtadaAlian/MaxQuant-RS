@@ -209,23 +209,34 @@ pub fn score_ions_against_spectrum(
         &mut heap_ranks
     };
 
-    let mut n_base = 0_i32;
+    let mut n_base_1p = 0_i32;
+    let mut n_base_2p = 0_i32;
     let mut n_add = [0_i32; MAX_CACHE_TOPX + 1];
-    let mut k_add = [0_i32; MAX_CACHE_TOPX + 1];
+    let mut k_add_1p = [0_i32; MAX_CACHE_TOPX + 1];
+    let mut k_add_2p = [0_i32; MAX_CACHE_TOPX + 1];
     let max_q_i32 = max_q as i32;
 
-    // Pass 1: primary backbone ions (`dependent_parent < 0`)
+    // Pass 1: primary backbone ions (`dependent_parent == -1` for 1+, `-2` for 2+)
     for (i, (&mz, &dep)) in ion_mzs.iter().zip(dependent_parent.iter()).enumerate() {
         if dep >= 0 || mz < min_bound || mz > max_bound {
             continue;
         }
-        n_base += 1;
+        let is_2plus = dep <= -2;
+        if is_2plus {
+            n_base_2p += 1;
+        } else {
+            n_base_1p += 1;
+        }
         if let Some(peak_idx) = closest_index_m(spec_mzs, mz) {
             if tol.matches(spec_mzs[peak_idx], mz) {
                 let r = spec_topx_0based[peak_idx];
                 if r >= 0 && r < max_q_i32 {
                     parent_ranks[i] = r;
-                    k_add[(r as usize) + 1] += 1;
+                    if is_2plus {
+                        k_add_2p[(r as usize) + 1] += 1;
+                    } else {
+                        k_add_1p[(r as usize) + 1] += 1;
+                    }
                 }
             }
         }
@@ -249,25 +260,41 @@ pub fn score_ions_against_spectrum(
                 let d_rank = spec_topx_0based[peak_idx];
                 if d_rank >= 0 && d_rank < max_q_i32 {
                     let active_q = (p_rank.max(d_rank) as usize) + 1;
-                    k_add[active_q] += 1;
+                    k_add_1p[active_q] += 1;
                 }
             }
         }
     }
 
-    let mut cur_n = n_base;
-    let mut cur_k = 0_i32;
+    // Cox et al. 2011 (Andromeda): for z >= 3 with 2+ fragments enabled, evaluate both
+    // 1+-only `(n_1, k_1)` and 1+/2+ `(n_1 + n_2, k_1 + k_2)` and take the maximum score.
+    let mut cur_n1 = n_base_1p;
+    let mut cur_k1 = 0_i32;
+    let mut cur_k2 = 0_i32;
     let mut best_score = 0.0_f64;
     let mut best_k = 0_usize;
 
     for q in 1..=max_q {
-        cur_n += n_add[q];
-        cur_k += k_add[q];
-        if q >= min_q && cur_k > 0 && cur_n > 0 {
-            let s = cached_andromeda_score(cur_n, cur_k, q as i32, topx_window);
-            if s > best_score {
-                best_score = s;
-                best_k = cur_k as usize;
+        cur_n1 += n_add[q];
+        cur_k1 += k_add_1p[q];
+        cur_k2 += k_add_2p[q];
+        if q >= min_q {
+            let total_matched_at_q = (cur_k1 + cur_k2) as usize;
+            if cur_k1 > 0 && cur_n1 > 0 {
+                let s1 = cached_andromeda_score(cur_n1, cur_k1, q as i32, topx_window);
+                if s1 > best_score {
+                    best_score = s1;
+                    best_k = total_matched_at_q;
+                }
+            }
+            if n_base_2p > 0 && (cur_k1 + cur_k2) > 0 {
+                let n12 = cur_n1 + n_base_2p;
+                let k12 = cur_k1 + cur_k2;
+                let s12 = cached_andromeda_score(n12, k12, q as i32, topx_window);
+                if s12 > best_score || (s12 == best_score && total_matched_at_q > best_k) {
+                    best_score = s12;
+                    best_k = total_matched_at_q;
+                }
             }
         }
     }

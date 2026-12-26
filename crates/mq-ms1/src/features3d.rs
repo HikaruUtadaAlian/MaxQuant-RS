@@ -92,6 +92,116 @@ impl Ms1FeatureMap {
             })
     }
 
+    /// Matches an MS2 scan's trigger `target_mz` against co-eluting 3D `Ms1Feature`s within `±ppm_tol`
+    /// using a strict 3-tier hierarchy:
+    /// 1. Direct `M+0` monoisotopic match (`m = 0`) with matching `known_charge` (never overridden by neighbor `M+1`!).
+    /// 2. `M+1 .. M+3` C13 trigger back-stepping with matching `known_charge` (only if `target_mz` was not already
+    ///    back-stepped below `isolation_window` center by the vendor header).
+    /// 3. Multi-scan `>= 3`-isotope `z >= 2` peptide feature rescue when Xcalibur mis-assigned precursor charge.
+    pub fn find_best_precursor_feature_with_isotopes(
+        &self,
+        target_mz: f64,
+        known_charge: Option<u8>,
+        rt_min: f64,
+        isolation_window: Option<(f64, f64)>,
+        ppm_tol: f64,
+        rt_pad_min: f64,
+    ) -> Option<&Ms1Feature> {
+        if !(target_mz.is_finite() && target_mz > 0.0 && ppm_tol.is_finite() && ppm_tol >= 0.0) {
+            return None;
+        }
+        let known_z = known_charge.filter(|&z| z > 0);
+
+        // Tier 1: Exact M+0 monoisotopic match at known charge (or any charge if precursor charge is unknown)
+        if let Some(m0_hit) =
+            self.find_best_feature(target_mz, known_z, rt_min, ppm_tol, rt_pad_min)
+        {
+            return Some(m0_hit);
+        }
+
+        let already_backstepped = isolation_window.is_some_and(|(a, b)| {
+            a.is_finite() && b.is_finite() && (0.5 * (a + b) - target_mz) > 0.15
+        });
+        if already_backstepped {
+            return None;
+        }
+
+        let dm = target_mz * ppm_tol * 1e-6;
+        let min_mono = (target_mz - 3.0 * ISOTOPE_DIFF - dm).max(0.0);
+        let candidates = self.query_mz_range(min_mono, target_mz + dm);
+
+        // Tier 2: M+1..M+3 C13 back-stepping preserving known charge (or any charge if unknown)
+        let mut best_t2: Option<&Ms1Feature> = None;
+        let mut best_t2_w = f64::NEG_INFINITY;
+        for f in candidates {
+            if let Some(sz) = known_z {
+                if f.charge != sz {
+                    continue;
+                }
+            }
+            let rt_ok = !rt_min.is_finite()
+                || (rt_min >= f.rt_start_min - rt_pad_min && rt_min <= f.rt_end_min + rt_pad_min);
+            if !rt_ok || f.charge == 0 || f.n_isotopes < 2 {
+                continue;
+            }
+            let max_iso = f.n_isotopes.saturating_sub(1).min(3);
+            let step = ISOTOPE_DIFF / f64::from(f.charge);
+            for m in 1..=max_iso {
+                let iso_mz = f.monoisotopic_mz + f64::from(m) * step;
+                let ppm_err = ((iso_mz - target_mz).abs() / target_mz) * 1e6;
+                if ppm_err <= ppm_tol {
+                    let w = f.intensity_sum.max(1.0)
+                        / ((1.0 + 0.35 * f64::from(m)) * (1.0 + 0.20 * ppm_err));
+                    if w > best_t2_w {
+                        best_t2_w = w;
+                        best_t2 = Some(f);
+                    }
+                }
+            }
+        }
+        if best_t2.is_some() {
+            return best_t2;
+        }
+
+        // Tier 3: Rescue off-by-one (±1) mis-assigned Xcalibur charge only via genuine multi-scan >=3-isotope z>=2 peptide hills
+        if let Some(sz) = known_z {
+            let mut best_t3: Option<&Ms1Feature> = None;
+            let mut best_t3_w = f64::NEG_INFINITY;
+            for f in candidates {
+                if f.charge < 2
+                    || f.n_isotopes < 3
+                    || f.rt_end_min <= f.rt_start_min
+                    || (i16::from(f.charge) - i16::from(sz)).abs() != 1
+                {
+                    continue;
+                }
+                let rt_ok = !rt_min.is_finite()
+                    || (rt_min >= f.rt_start_min - rt_pad_min
+                        && rt_min <= f.rt_end_min + rt_pad_min);
+                if !rt_ok {
+                    continue;
+                }
+                let max_iso = f.n_isotopes.saturating_sub(1).min(2);
+                let step = ISOTOPE_DIFF / f64::from(f.charge);
+                for m in 0..=max_iso {
+                    let iso_mz = f.monoisotopic_mz + f64::from(m) * step;
+                    let ppm_err = ((iso_mz - target_mz).abs() / target_mz) * 1e6;
+                    if ppm_err <= ppm_tol {
+                        let w = f.intensity_sum.max(1.0)
+                            / ((1.0 + 0.35 * f64::from(m)) * (1.0 + 0.20 * ppm_err));
+                        if w > best_t3_w {
+                            best_t3_w = w;
+                            best_t3 = Some(f);
+                        }
+                    }
+                }
+            }
+            return best_t3;
+        }
+
+        None
+    }
+
     /// Refines an MS2 scan's primary precursor `(monoisotopic_mz, charge, intensity_sum)` and
     /// discovers co-isolated Second-Peptide candidate `(monoisotopic_mz, charge, intensity_sum)` features
     /// inside `scan.isolation_window` (default `±0.7 Th` around `scan.precursor_mz`).
@@ -104,11 +214,12 @@ impl Ms1FeatureMap {
             return (None, Vec::new());
         };
 
-        // 1. Primary precursor refinement: closest overlapping 3D Ms1Feature within 10 ppm of scan.precursor_mz
-        let best_primary = self.find_best_feature(
+        let known_z = scan.precursor_charge.filter(|&z| z > 0);
+        let best_primary = self.find_best_precursor_feature_with_isotopes(
             raw_prec_mz,
-            None,
+            known_z,
             scan.rt_min,
+            scan.isolation_window,
             REFINEMENT_PPM_TOL,
             RT_FEATURE_PAD_MIN,
         );
@@ -160,6 +271,10 @@ impl Ms1FeatureMap {
 
         let mut second_peptides: Vec<(f64, u8, f64)> = Vec::new();
         for f in self.query_mz_range(iso_lo, iso_hi) {
+            // Require either multi-scan 3D elution profile or >=3-isotope 2D envelope
+            if f.rt_end_min <= f.rt_start_min && f.n_isotopes < 3 {
+                continue;
+            }
             if scan.rt_min.is_finite()
                 && !(scan.rt_min >= f.rt_start_min - RT_FEATURE_PAD_MIN
                     && scan.rt_min <= f.rt_end_min + RT_FEATURE_PAD_MIN)
@@ -174,8 +289,8 @@ impl Ms1FeatureMap {
                 continue;
             }
 
-            // Exclude C13 isotopologues (M+1 .. M+4) of the primary identified precursor
-            let is_c13 = (1..=4_u8).any(|k| {
+            // Exclude C13 isotopologues (M-2 .. M+4) relative to primary precursor
+            let is_c13 = (-2..=4_i8).filter(|&k| k != 0).any(|k| {
                 let matches_charge_c13 = |z: u8| -> bool {
                     if z == 0 {
                         return false;
@@ -196,6 +311,7 @@ impl Ms1FeatureMap {
         }
 
         second_peptides.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.total_cmp(&b.0)));
+        second_peptides.truncate(3);
 
         (refined, second_peptides)
     }
@@ -395,7 +511,9 @@ pub fn detect_ms1_features_3d(run: &RawRun, ppm_tol: f64) -> Ms1FeatureMap {
 
     let mut features: Vec<Ms1Feature> = finished
         .into_iter()
-        .filter(|h| h.n_scans >= min_scans_required && h.intensity_sum > 0.0)
+        .filter(|h| {
+            (h.n_scans >= min_scans_required || h.max_n_isotopes >= 3) && h.intensity_sum > 0.0
+        })
         .map(|h| {
             let mono_mz = h.weighted_mz_num / h.intensity_sum;
             Ms1Feature {
@@ -533,7 +651,7 @@ fn trace_ms1_chain(
         return None;
     }
 
-    let score = sum_intensity * (chain.len() as f64) * cos_sim * cos_sim;
+    let score = sum_intensity * cos_sim.powi(4);
     Some((sum_intensity, score))
 }
 
@@ -787,5 +905,180 @@ mod tests {
         assert_eq!(second_peps[0].1, 3);
         assert!((second_peps[0].0 - 500.6200).abs() < 1e-4);
         assert!(second_peps[0].2 > 10_000.0);
+    }
+
+    #[test]
+    fn refine_and_find_second_peptides_backsteps_c13_trigger_and_preserves_known_charge() {
+        // True z = 3 peptide feature at monoisotopic m/z 510.2700 (M+1 = 510.2700 + ISOTOPE_DIFF/3 = 510.6045)
+        let mono_z3 = 510.2700_f64;
+        let m1_z3 = mono_z3 + ISOTOPE_DIFF / 3.0;
+        let fmap = Ms1FeatureMap {
+            features: vec![
+                Ms1Feature {
+                    id: 0,
+                    monoisotopic_mz: mono_z3,
+                    neutral_mass: mz_to_neutral_mass(mono_z3, 3),
+                    charge: 3,
+                    rt_apex_min: 12.3,
+                    rt_start_min: 12.0,
+                    rt_end_min: 12.6,
+                    intensity_sum: 250_000.0,
+                    intensity_apex: 95_000.0,
+                    n_isotopes: 4,
+                },
+                // Stray z = 1 background hill sitting right at m1_z3 (must NOT overwrite known z = 3!)
+                Ms1Feature {
+                    id: 1,
+                    monoisotopic_mz: m1_z3,
+                    neutral_mass: mz_to_neutral_mass(m1_z3, 1),
+                    charge: 1,
+                    rt_apex_min: 12.3,
+                    rt_start_min: 11.8,
+                    rt_end_min: 12.8,
+                    intensity_sum: 500_000.0,
+                    intensity_apex: 150_000.0,
+                    n_isotopes: 2,
+                },
+            ],
+        };
+
+        let ms2_on_c13 = MsScan {
+            scan_number: ScanNumber(5449),
+            ms_level: MsLevel::Ms2,
+            rt_min: 12.32,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            is_centroided: true,
+            precursor_mz: Some(m1_z3 + 0.0003), // Xcalibur triggered on +1 C13 peak of z=3!
+            precursor_charge: Some(3),
+            precursor_intensity: 80_000.0,
+            isolation_window: None,
+            inv_k0: None,
+            mzs: vec![175.1190],
+            intensities: vec![10_000.0],
+        };
+
+        let (refined, _sec) = fmap.refine_and_find_second_peptides(&ms2_on_c13, None);
+        let (ref_mz, ref_z, _ref_int) = refined.expect("must refine C13 trigger back to M+0");
+        assert_eq!(
+            ref_z, 3,
+            "must preserve known FTMS precursor charge z=3 instead of overwriting with z=1 background"
+        );
+        assert!(
+            (ref_mz - mono_z3).abs() < 1e-4,
+            "must back-step M+1 C13 trigger ({m1_z3}) to monoisotopic M+0 ({mono_z3}), got {ref_mz}"
+        );
+    }
+
+    #[test]
+    fn refine_prefers_m0_over_louder_neighbor_m1_and_rescues_misassigned_z3_to_3isotope_z2() {
+        // Case 1 (Scan 10599 bug): true M+0 feature at 775.8961 (int 2e6) co-elutes with a 50x louder
+        // neighbor feature at 775.8961 - ISOTOPE_DIFF/2 (775.3944, int 1e8, n_isotopes=4).
+        // Because sel_mz = 775.8964 already matches true M+0 (m=0) within 10 ppm, it MUST NOT be stolen by neighbor's M+1!
+        let true_m0 = 775.8961_f64;
+        let louder_neighbor_m0 = true_m0 - ISOTOPE_DIFF / 2.0;
+
+        // Case 2 (Scan 5480 bug): Xcalibur triggered on M+1 (561.3052) and mis-assigned z = 3,
+        // while the only co-eluting 3D feature is a genuine 3-isotope multi-scan z = 2 feature at 560.8035!
+        let z2_m0 = 560.8035_f64;
+        let z2_m1 = z2_m0 + ISOTOPE_DIFF / 2.0;
+
+        let mut features = vec![
+            Ms1Feature {
+                id: 0,
+                monoisotopic_mz: z2_m0,
+                neutral_mass: mz_to_neutral_mass(z2_m0, 2),
+                charge: 2,
+                rt_apex_min: 15.0,
+                rt_start_min: 14.8,
+                rt_end_min: 15.2,
+                intensity_sum: 900_000.0,
+                intensity_apex: 400_000.0,
+                n_isotopes: 4,
+            },
+            Ms1Feature {
+                id: 1,
+                monoisotopic_mz: louder_neighbor_m0,
+                neutral_mass: mz_to_neutral_mass(louder_neighbor_m0, 2),
+                charge: 2,
+                rt_apex_min: 25.0,
+                rt_start_min: 24.7,
+                rt_end_min: 25.3,
+                intensity_sum: 100_000_000.0,
+                intensity_apex: 40_000_000.0,
+                n_isotopes: 4,
+            },
+            Ms1Feature {
+                id: 2,
+                monoisotopic_mz: true_m0,
+                neutral_mass: mz_to_neutral_mass(true_m0, 2),
+                charge: 2,
+                rt_apex_min: 25.0,
+                rt_start_min: 24.8,
+                rt_end_min: 25.2,
+                intensity_sum: 2_000_000.0,
+                intensity_apex: 800_000.0,
+                n_isotopes: 3,
+            },
+        ];
+        features.sort_by(|a, b| a.monoisotopic_mz.total_cmp(&b.monoisotopic_mz));
+        let fmap = Ms1FeatureMap { features };
+
+        let scan_10599 = MsScan {
+            scan_number: ScanNumber(10599),
+            ms_level: MsLevel::Ms2,
+            rt_min: 25.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            is_centroided: true,
+            precursor_mz: Some(775.8964),
+            precursor_charge: Some(2),
+            precursor_intensity: 500_000.0,
+            isolation_window: Some((775.3975, 777.3975)),
+            inv_k0: None,
+            mzs: vec![175.1190],
+            intensities: vec![10_000.0],
+        };
+        let (ref_10599, _) = fmap.refine_and_find_second_peptides(&scan_10599, None);
+        let (mz1, z1, _) = ref_10599.expect("refined 10599");
+        assert_eq!(z1, 2);
+        assert!(
+            (mz1 - true_m0).abs() < 1e-4,
+            "m=0 feature ({true_m0}) must never be stolen by louder neighbor M+1 ({louder_neighbor_m0}), got {mz1}"
+        );
+
+        let scan_5480 = MsScan {
+            scan_number: ScanNumber(5480),
+            ms_level: MsLevel::Ms2,
+            rt_min: 15.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            is_centroided: true,
+            precursor_mz: Some(z2_m1),
+            precursor_charge: Some(3),
+            precursor_intensity: 300_000.0,
+            isolation_window: None,
+            inv_k0: None,
+            mzs: vec![175.1190],
+            intensities: vec![10_000.0],
+        };
+        let (ref_5480, _) = fmap.refine_and_find_second_peptides(&scan_5480, None);
+        let (mz2, z2, _) = ref_5480.expect("refined 5480");
+        assert_eq!(
+            z2, 2,
+            "must rescue mis-assigned z=3 to multi-scan >=3-isotope z=2 feature"
+        );
+        assert!((mz2 - z2_m0).abs() < 1e-4);
+
+        // Case 3 (Scan 17272 bug): known z = 4 must NOT jump by |Δz| = 2 onto a z = 2 feature!
+        let scan_17272 = MsScan {
+            precursor_charge: Some(4),
+            ..scan_5480
+        };
+        let (ref_17272, _) = fmap.refine_and_find_second_peptides(&scan_17272, None);
+        assert!(
+            ref_17272.is_none(),
+            "known z=4 precursor must never be corrupted to z=2 (|Δz|=2), got {ref_17272:?}"
+        );
     }
 }
