@@ -175,10 +175,17 @@ pub struct DigestAndModParams {
     pub max_unspecific_len: usize,
     pub max_peptide_mass: f64,
     pub max_n_mods: u8,
+    /// Stock MaxQuant `maxCombinations` (`MsLib [474, 475]`): caps positional isomers per
+    /// modification composition (`60` for First Search per `MQL [7214]`, `200` for Main Search `.apar`).
+    /// Set to `0` to disable capping.
+    pub max_combinations: usize,
     pub fixed_mods: Vec<ModificationDef>,
     pub variable_mods: Vec<ModificationDef>,
     pub isobaric_internal_delta: Option<f64>,
     pub isobaric_terminal_delta: Option<f64>,
+    /// Whether decoy proteins in the `ProteinArena` are digested into `DatabaseIndex`.
+    /// Stock `MQL [7214]` sets `decoyMode = 0` (`include_decoys = false`) for `FirstSearch`.
+    pub include_decoys: bool,
 }
 
 impl Default for DigestAndModParams {
@@ -191,10 +198,12 @@ impl Default for DigestAndModParams {
             max_unspecific_len: 25,
             max_peptide_mass: 4600.0,
             max_n_mods: 5,
+            max_combinations: 200,
             fixed_mods: Vec::new(),
             variable_mods: Vec::new(),
             isobaric_internal_delta: None,
             isobaric_terminal_delta: None,
+            include_decoys: true,
         }
     }
 }
@@ -233,8 +242,19 @@ impl DigestAndModParams {
             fixed_mods.push(def.clone());
         }
 
-        let active_var_names = if first_search && pg.use_var_mods_first_search {
-            &pg.var_mods_first_search
+        // Stock MaxQuant CIL `[7214] GroupParams::GetSearchEngineParams` (`IL_0001..0125`):
+        // - For First Search: if `enzymeMode > 0` (semi/unspecific), clear variable mods;
+        //   else if `useVariableModificationsFirstSearch`, use `variableModificationsFirstSearch`;
+        //   else retain main `variableModifications`.
+        // - First Search also clamps `maxNmods = min(2, pg.max_n_mods)` and `maxPeptideMass = min(4000.0, mqpar.max_peptide_mass)`.
+        let active_var_names: &[String] = if first_search {
+            if pg.enzyme_mode > 0 {
+                &[]
+            } else if pg.use_var_mods_first_search {
+                &pg.var_mods_first_search
+            } else {
+                &pg.variable_modifications
+            }
         } else {
             &pg.variable_modifications
         };
@@ -250,6 +270,19 @@ impl DigestAndModParams {
                 variable_mods.push(def.clone());
             }
         }
+
+        let eff_max_n_mods = if variable_mods.is_empty() {
+            0
+        } else if first_search {
+            pg.max_n_mods.min(2)
+        } else {
+            pg.max_n_mods
+        };
+        let eff_max_peptide_mass = if first_search {
+            mqpar.max_peptide_mass.min(4000.0)
+        } else {
+            mqpar.max_peptide_mass
+        };
 
         let (isobaric_internal_delta, isobaric_terminal_delta) = if matches!(
             pg.lcms_run_type,
@@ -290,12 +323,14 @@ impl DigestAndModParams {
             max_missed_cleavages: pg.max_missed_cleavages,
             min_peptide_len: mqpar.min_peptide_len,
             max_unspecific_len: 25,
-            max_peptide_mass: mqpar.max_peptide_mass,
-            max_n_mods: pg.max_n_mods,
+            max_peptide_mass: eff_max_peptide_mass,
+            max_n_mods: eff_max_n_mods,
+            max_combinations: if first_search { 60 } else { 200 },
             fixed_mods,
             variable_mods,
             isobaric_internal_delta,
             isobaric_terminal_delta,
+            include_decoys: !first_search,
         })
     }
 }
@@ -497,6 +532,7 @@ pub fn digest_arena_unique(
     let per_protein_spans: Vec<Vec<PeptideSpan>> = arena
         .entries()
         .par_iter()
+        .filter(|meta| params.include_decoys || !meta.is_decoy)
         .map(|meta| {
             let seq = arena.sequence(meta.id);
             digest_protein(
@@ -772,12 +808,23 @@ fn expand_peptide_mod_states(
     let mut out_mods = Vec::new();
     let mut active_mods = Vec::with_capacity(params.max_n_mods as usize);
 
+    let max_combinations = params.max_combinations;
+    let intermediate_cap = if max_combinations > 0 {
+        ((max_combinations as f64) * 1.5).round().max(5000.0) as usize
+    } else {
+        usize::MAX
+    };
+    let use_intermediate_cap = max_combinations > 0 && slots.len() >= 10 && params.max_n_mods >= 3;
+    let mut comp_counts: FxHashMap<Vec<u16>, usize> = FxHashMap::default();
+
     let ctx = ExpansionCtx {
         peptide_id: pep.id,
         max_n_mods: params.max_n_mods as usize,
         max_mass: params.max_peptide_mass,
         slots: &slots,
         suffix_min: &suffix_min,
+        intermediate_cap,
+        use_intermediate_cap,
     };
 
     dfs_expand_slots(
@@ -787,9 +834,78 @@ fn expand_peptide_mod_states(
         &mut active_mods,
         &mut out_entries,
         &mut out_mods,
+        &mut comp_counts,
     );
 
+    if max_combinations > 0 && out_entries.len() > max_combinations {
+        subsample_entries_by_composition(&mut out_entries, &mut out_mods, max_combinations);
+    }
+
     (out_entries, out_mods)
+}
+
+fn mod_composition_key(mods: &[ModPlacement]) -> Vec<u16> {
+    let mut key: Vec<u16> = mods.iter().map(|m| m.mod_id.0).collect();
+    key.sort_unstable();
+    key
+}
+
+/// Exact Stock MaxQuant `MsLib [474, 475]` (`AndromedaScore::ApplyVariableModificationsFixedNumbers`
+/// and `SubSample`): caps positional isomers per unique modification composition to
+/// `max_combinations` via uniform index subsampling `round_ties_even((n - 1) / (k - 1) * i)`.
+fn subsample_entries_by_composition(
+    entries: &mut Vec<ModPeptideEntry>,
+    mod_pool: &mut Vec<ModPlacement>,
+    max_combinations: usize,
+) {
+    let mut groups: FxHashMap<Vec<u16>, Vec<usize>> = FxHashMap::default();
+    for (idx, entry) in entries.iter().enumerate() {
+        let s = entry.mod_start as usize;
+        let e = s + entry.mod_len as usize;
+        let key = mod_composition_key(&mod_pool[s..e]);
+        groups.entry(key).or_default().push(idx);
+    }
+    if groups.values().all(|g| g.len() <= max_combinations) {
+        return;
+    }
+
+    let mut keep = vec![false; entries.len()];
+    for indices in groups.values() {
+        let n = indices.len();
+        if n <= max_combinations {
+            for &idx in indices {
+                keep[idx] = true;
+            }
+        } else if max_combinations == 1 {
+            keep[indices[0]] = true;
+        } else {
+            let step = ((n - 1) as f64) / ((max_combinations - 1) as f64);
+            for i in 0..max_combinations {
+                let pos = (step * (i as f64)).round_ties_even() as usize;
+                keep[indices[pos.min(n - 1)]] = true;
+            }
+        }
+    }
+
+    let mut new_entries = Vec::with_capacity(entries.len());
+    let mut new_mods = Vec::with_capacity(mod_pool.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        if !keep[idx] {
+            continue;
+        }
+        let s = entry.mod_start as usize;
+        let e = s + entry.mod_len as usize;
+        let new_start = new_mods.len() as u32;
+        new_mods.extend_from_slice(&mod_pool[s..e]);
+        new_entries.push(ModPeptideEntry {
+            peptide_id: entry.peptide_id,
+            neutral_mass: entry.neutral_mass,
+            mod_start: new_start,
+            mod_len: entry.mod_len,
+        });
+    }
+    *entries = new_entries;
+    *mod_pool = new_mods;
 }
 
 struct ExpansionCtx<'a> {
@@ -798,6 +914,8 @@ struct ExpansionCtx<'a> {
     max_mass: f64,
     slots: &'a [ModCandidateSlot],
     suffix_min: &'a [f64],
+    intermediate_cap: usize,
+    use_intermediate_cap: bool,
 }
 
 fn dfs_expand_slots(
@@ -807,6 +925,7 @@ fn dfs_expand_slots(
     active_mods: &mut Vec<ModPlacement>,
     out_entries: &mut Vec<ModPeptideEntry>,
     out_mods: &mut Vec<ModPlacement>,
+    comp_counts: &mut FxHashMap<Vec<u16>, usize>,
 ) {
     if running_mass + ctx.suffix_min[idx] > ctx.max_mass + 1e-9 {
         return;
@@ -814,6 +933,14 @@ fn dfs_expand_slots(
 
     if idx == ctx.slots.len() {
         if running_mass <= ctx.max_mass {
+            if ctx.use_intermediate_cap && !active_mods.is_empty() {
+                let key = mod_composition_key(active_mods);
+                let cnt = comp_counts.entry(key).or_insert(0);
+                if *cnt >= ctx.intermediate_cap {
+                    return;
+                }
+                *cnt += 1;
+            }
             let mod_start = out_mods.len() as u32;
             let mod_len = active_mods.len() as u8;
             out_mods.extend_from_slice(active_mods);
@@ -837,6 +964,7 @@ fn dfs_expand_slots(
         active_mods,
         out_entries,
         out_mods,
+        comp_counts,
     );
 
     // Branch 1..=k: variable PTM placed at slot (displacing any TMT/iTRAQ base label on this slot)
@@ -853,6 +981,7 @@ fn dfs_expand_slots(
                 active_mods,
                 out_entries,
                 out_mods,
+                comp_counts,
             );
             active_mods.pop();
         }
@@ -977,15 +1106,17 @@ MACDEFKGHIKR
         let params = DigestAndModParams {
             enzymes: vec![Enzyme::TrypsinP],
             enzyme_mode: 0,
-            max_missed_cleavages: 1,
+            max_missed_cleavages: 2,
             min_peptide_len: 7,
             max_unspecific_len: 25,
             max_peptide_mass: 4600.0,
             max_n_mods: 3,
+            max_combinations: 200,
             fixed_mods: vec![carb_c.clone()],
             variable_mods: vec![ac_k.clone(), ac_nterm.clone()],
             isobaric_internal_delta: Some(tmt_delta),
             isobaric_terminal_delta: Some(tmt_delta),
+            include_decoys: true,
         };
 
         let db = DatabaseIndex::build(&arena, &params);
@@ -999,12 +1130,27 @@ MACDEFKGHIKR
             );
         }
 
-        let pep = db
+        // Under NotCterm Acetyl (K), ACDEFKGHIK (C-term K) has 4 states (N-term x internal K),
+        // while ACDEFKGHIKR (2 internal Ks + C-term R) has all 8 (2^3) displacement states!
+        let pep_cterm_k = db
             .peptides
             .iter()
             .find(|p| p.sequence(&arena) == b"ACDEFKGHIK")
             .expect("missing ACDEFKGHIK");
-        let unmod = peptide_unmodified_monoisotopic_mass(b"ACDEFKGHIK").unwrap();
+        assert_eq!(
+            db.entries
+                .iter()
+                .filter(|e| e.peptide_id == pep_cterm_k.id)
+                .count(),
+            4
+        );
+
+        let pep = db
+            .peptides
+            .iter()
+            .find(|p| p.sequence(&arena) == b"ACDEFKGHIKR")
+            .expect("missing ACDEFKGHIKR");
+        let unmod = peptide_unmodified_monoisotopic_mass(b"ACDEFKGHIKR").unwrap();
 
         let pep_entries: Vec<&ModPeptideEntry> = db
             .entries
@@ -1097,5 +1243,172 @@ MACDEFKGHIKR
         // Only K at pos 5 can be modified on "ACDEFKGHIK", never C-terminal K at pos 9
         assert_eq!(mod_entries.len(), 1);
         assert_eq!(db.entry_mods(mod_entries[0])[0].pos, 5);
+    }
+
+    #[test]
+    fn first_search_params_follow_stock_cil_7214_var_mods_max_n_mods_and_max_mass() {
+        use crate::mqpar::ParameterGroup;
+
+        let reg = ModificationRegistry::builtin_defaults();
+        let mut mqpar = MqPar {
+            max_peptide_mass: 4600.0,
+            ..MqPar::default()
+        };
+        mqpar.parameter_groups.push(ParameterGroup {
+            enzyme_mode: 0,
+            max_n_mods: 5,
+            fixed_modifications: vec!["Carbamidomethyl (C)".to_string()],
+            variable_modifications: vec![
+                "Oxidation (M)".to_string(),
+                "Acetyl (Protein N-term)".to_string(),
+                "Lactyl (K)".to_string(),
+            ],
+            use_var_mods_first_search: false,
+            var_mods_first_search: Vec::new(),
+            ..ParameterGroup::default()
+        });
+
+        // Case 1: `useVariableModificationsFirstSearch == false` (`MQL [7214] IL_0001..003f`):
+        // Stock keeps ALL `variableModifications`, caps `maxNmods = min(2, 5)`, and caps `maxPeptideMass = min(4000, 4600)`.
+        let fs = DigestAndModParams::from_mqpar_group(&mqpar, 0, &reg, true).expect("fs");
+        assert_eq!(fs.variable_mods.len(), 3);
+        assert_eq!(fs.max_n_mods, 2);
+        assert!((fs.max_peptide_mass - 4000.0).abs() < 1e-9);
+
+        // Case 2: `useVariableModificationsFirstSearch == true`: uses explicit `var_mods_first_search`.
+        mqpar.parameter_groups[0].use_var_mods_first_search = true;
+        mqpar.parameter_groups[0].var_mods_first_search = vec!["Oxidation (M)".to_string()];
+        let fs_override =
+            DigestAndModParams::from_mqpar_group(&mqpar, 0, &reg, true).expect("fs_override");
+        assert_eq!(fs_override.variable_mods.len(), 1);
+        assert_eq!(fs_override.variable_mods[0].title, "Oxidation (M)");
+        assert_eq!(fs_override.max_n_mods, 2);
+
+        // Case 3: `enzymeMode > 0` (semi-specific / unspecific): First Search clears `variable_mods`.
+        mqpar.parameter_groups[0].use_var_mods_first_search = false;
+        mqpar.parameter_groups[0].enzyme_mode = 3;
+        let fs_semi = DigestAndModParams::from_mqpar_group(&mqpar, 0, &reg, true).expect("fs_semi");
+        assert!(fs_semi.variable_mods.is_empty());
+        assert_eq!(fs_semi.max_n_mods, 0);
+    }
+
+    #[test]
+    fn first_search_database_excludes_decoy_proteins_matching_stock_cil_7214() {
+        use crate::mqpar::ParameterGroup;
+
+        // Stock MaxQuant CIL `[7214] GroupParams::GetSearchEngineParams` (`IL_0154..0167`) sets
+        // `decoyMode = 0` for `FirstSearch` so decoys never compete with targets during mass recalibration,
+        // while keeping target + contaminant proteins.
+        let fasta = ">sp|P10001|TGT_HUMAN\nACDEFGHIKLMNPQRSTVWY\n";
+        let arena = ProteinArena::from_fasta_str(fasta, Some(r">.*\|(.*)\|"), false, Some(b"KR"))
+            .expect("arena with decoys");
+        assert!(
+            arena.entries().iter().any(|m| m.is_decoy),
+            "sanity: arena contains decoy proteins"
+        );
+
+        let reg = ModificationRegistry::builtin_defaults();
+        let mut mqpar = MqPar::default();
+        mqpar.parameter_groups.push(ParameterGroup {
+            enzyme_mode: 0,
+            max_missed_cleavages: 1,
+            max_n_mods: 2,
+            fixed_modifications: vec!["Carbamidomethyl (C)".to_string()],
+            variable_modifications: vec!["Oxidation (M)".to_string()],
+            ..ParameterGroup::default()
+        });
+
+        let first_params =
+            DigestAndModParams::from_mqpar_group(&mqpar, 0, &reg, true).expect("first params");
+        let main_params =
+            DigestAndModParams::from_mqpar_group(&mqpar, 0, &reg, false).expect("main params");
+
+        let first_db = DatabaseIndex::build(&arena, &first_params);
+        let main_db = DatabaseIndex::build(&arena, &main_params);
+
+        let first_has_decoy = first_db.peptides.iter().any(|u| {
+            u.protein_occurrences
+                .iter()
+                .any(|&(pid, _)| arena.protein(pid).is_some_and(|m| m.is_decoy))
+        });
+        let main_has_decoy = main_db.peptides.iter().any(|u| {
+            u.protein_occurrences
+                .iter()
+                .any(|&(pid, _)| arena.protein(pid).is_some_and(|m| m.is_decoy))
+        });
+
+        assert!(
+            !first_has_decoy,
+            "FirstSearch DatabaseIndex must contain ZERO decoy proteins (Stock MQL [7214] decoyMode=0)"
+        );
+        assert!(
+            !first_db.entries.is_empty(),
+            "FirstSearch DatabaseIndex must still retain forward target peptides"
+        );
+        assert!(
+            main_has_decoy,
+            "MainSearch DatabaseIndex must retain decoy proteins for target-decoy FDR"
+        );
+    }
+
+    #[test]
+    fn enforces_stock_max_combinations_per_composition_with_uniform_subsampling_474_475() {
+        use crate::mqpar::ParameterGroup;
+
+        let reg = ModificationRegistry::builtin_defaults();
+        let mut mqpar = MqPar::default();
+        mqpar.parameter_groups.push(ParameterGroup {
+            variable_modifications: vec!["Phospho (STY)".to_string()],
+            max_n_mods: 5,
+            ..ParameterGroup::default()
+        });
+        let fs = DigestAndModParams::from_mqpar_group(&mqpar, 0, &reg, true).expect("fs");
+        let ms = DigestAndModParams::from_mqpar_group(&mqpar, 0, &reg, false).expect("ms");
+        assert_eq!(
+            fs.max_combinations, 60,
+            "Stock MQL [7214] FirstSearch maxCombinations is 60"
+        );
+        assert_eq!(
+            ms.max_combinations, 200,
+            "Stock MainSearch .apar maxCombinations is 200"
+        );
+
+        // 10 modifiable S residues: C(10,0)=1, C(10,1)=10, C(10,2)=45, C(10,3)=120, C(10,4)=210, C(10,5)=252.
+        // With max_combinations = 50, compositions with <=50 keep all isomers while >50 subsample to 50.
+        let fasta = ">sp|P99999|POLYS\nASSSSASSSASSSK\n";
+        let arena =
+            ProteinArena::from_fasta_str(fasta, Some(r">.*\|(.*)\|"), false, None).expect("arena");
+        let phospho = reg.get_by_title("Phospho (STY)").expect("phospho").clone();
+        let params = DigestAndModParams {
+            enzymes: vec![Enzyme::TrypsinP],
+            max_missed_cleavages: 0,
+            min_peptide_len: 7,
+            max_peptide_mass: 4600.0,
+            max_n_mods: 5,
+            max_combinations: 50,
+            variable_mods: vec![phospho],
+            include_decoys: false,
+            ..DigestAndModParams::default()
+        };
+        let db = DatabaseIndex::build(&arena, &params);
+        let mut counts = [0_usize; 6];
+        for e in &db.entries {
+            counts[e.mod_len as usize] += 1;
+        }
+        assert_eq!(counts[0], 1);
+        assert_eq!(counts[1], 10);
+        assert_eq!(counts[2], 45);
+        assert_eq!(
+            counts[3], 50,
+            "C(10,3)=120 must subsample to max_combinations=50"
+        );
+        assert_eq!(
+            counts[4], 50,
+            "C(10,4)=210 must subsample to max_combinations=50"
+        );
+        assert_eq!(
+            counts[5], 50,
+            "C(10,5)=252 must subsample to max_combinations=50"
+        );
     }
 }

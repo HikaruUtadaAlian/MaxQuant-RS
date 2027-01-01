@@ -269,6 +269,7 @@ pub fn apl_spectra_to_raw_run(name: &str, spectra: &[AplSpectrum]) -> RawRun {
             frag: FragMethod::Hcd,
             is_centroided: true,
             precursor_mz: Some(spec.precursor_mz),
+            isolation_target_mz: None,
             precursor_charge: (spec.charge > 0).then_some(spec.charge),
             precursor_intensity: 0.0,
             isolation_window: None,
@@ -280,6 +281,7 @@ pub fn apl_spectra_to_raw_run(name: &str, spectra: &[AplSpectrum]) -> RawRun {
     RawRun {
         name: name.to_string(),
         scans,
+        ms1_peak_bounds: Vec::new(),
     }
 }
 

@@ -12,11 +12,17 @@ pub struct SiteComparisonReport {
     pub site_count_ratio: f64,
     pub our_class_i_sites: usize,
     pub ref_class_i_sites: usize,
+    pub class_i_recall_pct: f64,
+    pub class_i_precision_pct: f64,
     pub class_i_overlap_pct: f64,
     pub window_15mer_recall_pct: f64,
+    pub window_15mer_precision_pct: f64,
+    pub window_15mer_f1_pct: f64,
     pub window_15mer_overlap_pct: f64,
     pub window_15mer_jaccard_pct: f64,
     pub window_31mer_overlap_pct: f64,
+    pub protein_pos_recall_pct: f64,
+    pub protein_pos_precision_pct: f64,
     pub protein_pos_overlap_pct: f64,
     pub protein_pos_jaccard_pct: f64,
     pub shared_sites_for_corr: usize,
@@ -213,9 +219,9 @@ fn paralog_aware_window_metrics(
     ours: &[&ParsedSiteRecord],
     refs: &[&ParsedSiteRecord],
     use_w15: bool,
-) -> (f64, f64, f64) {
+) -> (f64, f64, f64, f64, f64) {
     if ours.is_empty() && refs.is_empty() {
-        return (100.0, 100.0, 100.0);
+        return (100.0, 100.0, 100.0, 100.0, 100.0);
     }
     let mut our_pool: FxHashSet<&str> = FxHashSet::default();
     for r in ours {
@@ -251,6 +257,16 @@ fn paralog_aware_window_metrics(
     } else {
         100.0 * (ref_hit as f64) / (refs.len() as f64)
     };
+    let precision = if ours.is_empty() {
+        0.0
+    } else {
+        100.0 * (our_hit as f64) / (ours.len() as f64)
+    };
+    let f1 = if precision + recall <= 0.0 {
+        0.0
+    } else {
+        2.0 * precision * recall / (precision + recall)
+    };
     let min_sz = ours.len().min(refs.len());
     let overlap = if min_sz == 0 {
         0.0
@@ -263,7 +279,7 @@ fn paralog_aware_window_metrics(
     } else {
         100.0 * inter / (union_sz as f64)
     };
-    (recall, overlap, jaccard)
+    (recall, precision, f1, overlap, jaccard)
 }
 
 pub fn compare_sites_files(our_path: &Path, ref_path: &Path) -> Result<SiteComparisonReport> {
@@ -280,9 +296,10 @@ pub fn compare_sites_files(our_path: &Path, ref_path: &Path) -> Result<SiteCompa
 
     let our_refs_all: Vec<&ParsedSiteRecord> = ours.iter().collect();
     let ref_refs_all: Vec<&ParsedSiteRecord> = refs.iter().collect();
-    let (w15_recall, w15_overlap, w15_jaccard) =
+    let (w15_recall, w15_precision, w15_f1, w15_overlap, w15_jaccard) =
         paralog_aware_window_metrics(&our_refs_all, &ref_refs_all, true);
-    let (_, w31_overlap, _) = paralog_aware_window_metrics(&our_refs_all, &ref_refs_all, false);
+    let (_, _, _, w31_overlap, _) =
+        paralog_aware_window_metrics(&our_refs_all, &ref_refs_all, false);
 
     let our_class_i_rows: Vec<&ParsedSiteRecord> =
         ours.iter().filter(|r| r.loc_prob >= 0.75).collect();
@@ -290,7 +307,7 @@ pub fn compare_sites_files(our_path: &Path, ref_path: &Path) -> Result<SiteCompa
         refs.iter().filter(|r| r.loc_prob >= 0.75).collect();
     let our_class_i_sites = our_class_i_rows.len();
     let ref_class_i_sites = ref_class_i_rows.len();
-    let (_, class_i_overlap_pct, _) =
+    let (class_i_recall_pct, class_i_precision_pct, _, class_i_overlap_pct, _) =
         paralog_aware_window_metrics(&our_class_i_rows, &ref_class_i_rows, true);
 
     // Coordinate comparison (counting a match if primary coord matches OR any shared paralog coord matches)
@@ -315,6 +332,16 @@ pub fn compare_sites_files(our_path: &Path, ref_path: &Path) -> Result<SiteCompa
         .filter(|r| r.all_coords.iter().any(|c| our_all_coords.contains(c)))
         .count();
     let inter_coord = our_matched_by_coord.min(ref_matched_by_coord) as f64;
+    let protein_pos_recall_pct = if ref_sites == 0 {
+        0.0
+    } else {
+        100.0 * (ref_matched_by_coord as f64) / (ref_sites as f64)
+    };
+    let protein_pos_precision_pct = if our_sites == 0 {
+        0.0
+    } else {
+        100.0 * (our_matched_by_coord as f64) / (our_sites as f64)
+    };
     let min_rows = our_sites.min(ref_sites);
     let protein_pos_overlap_pct = if min_rows == 0 {
         0.0
@@ -358,11 +385,17 @@ pub fn compare_sites_files(our_path: &Path, ref_path: &Path) -> Result<SiteCompa
         site_count_ratio,
         our_class_i_sites,
         ref_class_i_sites,
+        class_i_recall_pct,
+        class_i_precision_pct,
         class_i_overlap_pct,
         window_15mer_recall_pct: w15_recall,
+        window_15mer_precision_pct: w15_precision,
+        window_15mer_f1_pct: w15_f1,
         window_15mer_overlap_pct: w15_overlap,
         window_15mer_jaccard_pct: w15_jaccard,
         window_31mer_overlap_pct: w31_overlap,
+        protein_pos_recall_pct,
+        protein_pos_precision_pct,
         protein_pos_overlap_pct,
         protein_pos_jaccard_pct,
         shared_sites_for_corr: score_pairs.len(),
@@ -374,6 +407,7 @@ pub fn compare_sites_files(our_path: &Path, ref_path: &Path) -> Result<SiteCompa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn compare_sites_files_matches_paralog_sequence_windows_regardless_of_paralog_ordering() {
@@ -409,6 +443,48 @@ mod tests {
             rep.window_15mer_overlap_pct
         );
         assert!((rep.class_i_overlap_pct - 100.0).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_sites_reports_bidirectional_recall_precision_and_f1_metrics() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("mq_compare_bidir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let ours_p = dir.join("ours.txt");
+        let refs_p = dir.join("refs.txt");
+
+        let header = "Proteins\tPositions within proteins\tProtein\tPosition\tSequence window\tLocalization prob\tScore\tReverse\tPotential contaminant\n";
+        // Ours has 2 sites (A and B); Ref has 4 sites (A, B, C, D) -> Precision = 100%, Recall = 50%, F1 = 66.6667%
+        fs::write(
+            &ours_p,
+            format!(
+                "{header}P00001\t10\tP00001\t10\t_______AAAAAAA_K_AAAAAAA_______\t0.99\t150.0\t\t\n\
+                 P00002\t20\tP00002\t20\t_______BBBBBBB_K_BBBBBBB_______\t0.95\t120.0\t\t\n"
+            ),
+        )
+        .expect("ours");
+        fs::write(
+            &refs_p,
+            format!(
+                "{header}P00001\t10\tP00001\t10\t_______AAAAAAA_K_AAAAAAA_______\t0.99\t148.0\t\t\n\
+                 P00002\t20\tP00002\t20\t_______BBBBBBB_K_BBBBBBB_______\t0.95\t118.0\t\t\n\
+                 P00003\t30\tP00003\t30\t_______CCCCCCC_K_CCCCCCC_______\t0.90\t90.0\t\t\n\
+                 P00004\t40\tP00004\t40\t_______DDDDDDD_K_DDDDDDD_______\t0.88\t85.0\t\t\n"
+            ),
+        )
+        .expect("refs");
+
+        let rep = compare_sites_files(&ours_p, &refs_p).expect("compare");
+        assert!((rep.window_15mer_precision_pct - 100.0).abs() < 1e-6);
+        assert!((rep.window_15mer_recall_pct - 50.0).abs() < 1e-6);
+        assert!((rep.window_15mer_f1_pct - 66.666_666_666_7).abs() < 1e-4);
+        assert!((rep.protein_pos_precision_pct - 100.0).abs() < 1e-6);
+        assert!((rep.protein_pos_recall_pct - 50.0).abs() < 1e-6);
+        assert!((rep.class_i_precision_pct - 100.0).abs() < 1e-6);
+        assert!((rep.class_i_recall_pct - 50.0).abs() < 1e-6);
         let _ = fs::remove_dir_all(&dir);
     }
 }

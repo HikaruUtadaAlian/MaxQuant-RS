@@ -3,6 +3,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+mkdir -p "$ROOT/target/test_scratch"
+export TMPDIR="$ROOT/target/test_scratch"
+export TMP="$ROOT/target/test_scratch"
+export TEMP="$ROOT/target/test_scratch"
+unset MAXQUANT_RS_SCRATCH_DIR || true
 
 echo "=== [Gate 1/4] cargo fmt --all -- --check ==="
 cargo fmt --all -- --check

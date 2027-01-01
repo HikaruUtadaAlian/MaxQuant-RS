@@ -95,6 +95,7 @@ mod tests {
                     n_isotopes: 3,
                 },
             ],
+            ..Ms1FeatureMap::default()
         };
 
         let pair =

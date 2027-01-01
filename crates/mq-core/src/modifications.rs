@@ -56,9 +56,39 @@ pub struct ModificationDef {
     pub sites: Vec<u8>,
     pub neutral_losses: Vec<f64>,
     pub diagnostic_ions: Vec<f64>,
+    #[serde(default)]
+    pub site_neutral_losses: Vec<(u8, Vec<f64>)>,
+    #[serde(default)]
+    pub site_diagnostic_ions: Vec<(u8, Vec<f64>)>,
 }
 
 impl ModificationDef {
+    /// Returns the modification-specific neutral loss masses (`Da`) applicable to residue `aa`
+    /// (matching Stock `MqUtil.Mol.Modification::GetSite(aa).neutralloss_collection`).
+    #[inline]
+    pub fn neutral_losses_for_site(&self, aa: u8) -> &[f64] {
+        if let Some((_, losses)) = self.site_neutral_losses.iter().find(|(s, _)| *s == aa) {
+            losses.as_slice()
+        } else if self.site_neutral_losses.is_empty() {
+            self.neutral_losses.as_slice()
+        } else {
+            &[]
+        }
+    }
+
+    /// Returns the neutral diagnostic ion masses (`Da`, before `+ MASS_PROTON`) applicable to
+    /// residue `aa` (matching Stock `MqUtil [3555] Modification::GetSite(aa).diagnostic_collection`).
+    #[inline]
+    pub fn diagnostic_ions_for_site(&self, aa: u8) -> &[f64] {
+        if let Some((_, diags)) = self.site_diagnostic_ions.iter().find(|(s, _)| *s == aa) {
+            diags.as_slice()
+        } else if self.site_diagnostic_ions.is_empty() {
+            self.diagnostic_ions.as_slice()
+        } else {
+            &[]
+        }
+    }
+
     #[inline]
     pub fn is_nterm_mod(&self) -> bool {
         matches!(
@@ -140,14 +170,7 @@ impl ModificationRegistry {
             &[],
             &[],
         );
-        reg.insert_builtin(
-            "Oxidation (M)",
-            "O",
-            ModPosition::Anywhere,
-            b"M",
-            &["H(4) C O S"],
-            &[],
-        );
+        reg.insert_builtin("Oxidation (M)", "O", ModPosition::Anywhere, b"M", &[], &[]);
         reg.insert_builtin(
             "Acetyl (Protein N-term)",
             "H(2) C(2) O",
@@ -167,7 +190,7 @@ impl ModificationRegistry {
         reg.insert_builtin(
             "Acetyl (K)",
             "H(2) C(2) O",
-            ModPosition::Anywhere,
+            ModPosition::NotCterm,
             b"K",
             &[],
             &["C(7) H(11) O N", "C(7) H(14) O N(2)"],
@@ -188,13 +211,15 @@ impl ModificationRegistry {
             &[],
             &[],
         );
-        reg.insert_builtin(
+        reg.insert_builtin_per_site(
             "Phospho (STY)",
             "H O(3) P",
             ModPosition::Anywhere,
-            b"STY",
-            &["H(3) O(4) P"],
-            &[],
+            &[
+                (b'S', &["H(3) O(4) P"], &[]),
+                (b'T', &["H(3) O(4) P"], &[]),
+                (b'Y', &["H(3) O(4) P"], &["C(8) H(10) O(4) N P"]),
+            ],
         );
         reg.insert_builtin(
             "Gln->pyro-Glu",
@@ -252,11 +277,13 @@ impl ModificationRegistry {
         );
 
         // Comprehensive Lysine Acylation / K-PTM repertoire
+        // Matches Stock MaxQuant `bin/conf/modifications.xml` (`position="notCterm"` for all K-acylations
+        // since lysine acylation blocks tryptic cleavage at C-terminal K).
         for title in ["Lactyl (K)", "La (K)"] {
             reg.insert_builtin(
                 title,
                 "H(4) C(3) O(2)",
-                ModPosition::Anywhere,
+                ModPosition::NotCterm,
                 b"K",
                 &[],
                 &[],
@@ -266,30 +293,34 @@ impl ModificationRegistry {
             reg.insert_builtin(
                 title,
                 "H(6) C(4) O(2)",
-                ModPosition::Anywhere,
+                ModPosition::NotCterm,
                 b"K",
                 &[],
                 &[],
             );
         }
-        for title in ["Kbhb (K)", "beta-hydroxybutyryl (K)"] {
+        for title in [
+            "Kbhb (K)",
+            "beta-hydroxybutyryl (K)",
+            "β-hydroxybutyryl (K)",
+        ] {
             reg.insert_builtin(
                 title,
                 "H(6) C(4) O(2)",
-                ModPosition::Anywhere,
+                ModPosition::NotCterm,
                 b"K",
                 &[],
                 &[],
             );
         }
         for title in ["Crotonyl (K)", "Crotony(K)", "Kcr (K)"] {
-            reg.insert_builtin(title, "H(4) C(4) O", ModPosition::Anywhere, b"K", &[], &[]);
+            reg.insert_builtin(title, "H(4) C(4) O", ModPosition::NotCterm, b"K", &[], &[]);
         }
         for title in ["Succinyl (K)", "Succ(K)", "Succinyl(K)"] {
             reg.insert_builtin(
                 title,
                 "H(4) C(4) O(3)",
-                ModPosition::Anywhere,
+                ModPosition::NotCterm,
                 b"K",
                 &[],
                 &[],
@@ -298,7 +329,7 @@ impl ModificationRegistry {
         reg.insert_builtin(
             "Malonyl (K)",
             "H(2) C(3) O(3)",
-            ModPosition::Anywhere,
+            ModPosition::NotCterm,
             b"K",
             &[],
             &[],
@@ -306,7 +337,7 @@ impl ModificationRegistry {
         reg.insert_builtin(
             "Glutaryl (K)",
             "H(6) C(5) O(3)",
-            ModPosition::Anywhere,
+            ModPosition::NotCterm,
             b"K",
             &[],
             &[],
@@ -314,7 +345,7 @@ impl ModificationRegistry {
         reg.insert_builtin(
             "Propionyl (K)",
             "H(4) C(3) O",
-            ModPosition::Anywhere,
+            ModPosition::NotCterm,
             b"K",
             &[],
             &[],
@@ -322,7 +353,7 @@ impl ModificationRegistry {
         reg.insert_builtin(
             "Butyryl (K)",
             "H(6) C(4) O",
-            ModPosition::Anywhere,
+            ModPosition::NotCterm,
             b"K",
             &[],
             &[],
@@ -501,13 +532,21 @@ impl ModificationRegistry {
         diag_comps: &[&str],
     ) {
         let delta_mass = parse_mq_composition(composition).unwrap_or(0.0);
-        let neutral_losses = loss_comps
+        let neutral_losses: Vec<f64> = loss_comps
             .iter()
             .filter_map(|c| parse_mq_composition(c).ok())
             .collect();
-        let diagnostic_ions = diag_comps
+        let diagnostic_ions: Vec<f64> = diag_comps
             .iter()
             .filter_map(|c| parse_mq_composition(c).ok())
+            .collect();
+        let site_neutral_losses = sites
+            .iter()
+            .map(|&aa| (aa, neutral_losses.clone()))
+            .collect();
+        let site_diagnostic_ions = sites
+            .iter()
+            .map(|&aa| (aa, diagnostic_ions.clone()))
             .collect();
         self.upsert_modification(ModificationDef {
             id: ModId(0),
@@ -518,6 +557,54 @@ impl ModificationRegistry {
             sites: sites.to_vec(),
             neutral_losses,
             diagnostic_ions,
+            site_neutral_losses,
+            site_diagnostic_ions,
+        });
+    }
+
+    fn insert_builtin_per_site(
+        &mut self,
+        title: &str,
+        composition: &str,
+        position: ModPosition,
+        site_specs: &[(u8, &[&str], &[&str])],
+    ) {
+        let delta_mass = parse_mq_composition(composition).unwrap_or(0.0);
+        let mut sites = Vec::with_capacity(site_specs.len());
+        let mut neutral_losses = Vec::new();
+        let mut diagnostic_ions = Vec::new();
+        let mut site_neutral_losses = Vec::with_capacity(site_specs.len());
+        let mut site_diagnostic_ions = Vec::with_capacity(site_specs.len());
+        for &(aa, loss_comps, diag_comps) in site_specs {
+            sites.push(aa);
+            let mut s_nl = Vec::new();
+            for &c in loss_comps {
+                if let Ok(m) = parse_mq_composition(c) {
+                    push_unique_mass(&mut s_nl, m);
+                    push_unique_mass(&mut neutral_losses, m);
+                }
+            }
+            let mut s_dg = Vec::new();
+            for &c in diag_comps {
+                if let Ok(m) = parse_mq_composition(c) {
+                    push_unique_mass(&mut s_dg, m);
+                    push_unique_mass(&mut diagnostic_ions, m);
+                }
+            }
+            site_neutral_losses.push((aa, s_nl));
+            site_diagnostic_ions.push((aa, s_dg));
+        }
+        self.upsert_modification(ModificationDef {
+            id: ModId(0),
+            title: title.to_string(),
+            composition: composition.to_string(),
+            delta_mass,
+            position,
+            sites,
+            neutral_losses,
+            diagnostic_ions,
+            site_neutral_losses,
+            site_diagnostic_ions,
         });
     }
 
@@ -567,20 +654,20 @@ impl ModificationRegistry {
                     }
                     b"modification_site" => {
                         if let Some(ref mut m) = cur_mod {
-                            m.push_site_from_attrs(e)?;
+                            m.enter_site_from_attrs(e)?;
                         }
                     }
                     b"neutralloss" => {
                         if let Some(ref mut m) = cur_mod {
                             if let Some(loss) = parse_comp_or_mass_attr(e)? {
-                                push_unique_mass(&mut m.neutral_losses, loss);
+                                m.push_neutral_loss(loss);
                             }
                         }
                     }
                     b"diagnostic" => {
                         if let Some(ref mut m) = cur_mod {
                             if let Some(diag) = parse_comp_or_mass_attr(e)? {
-                                push_unique_mass(&mut m.diagnostic_ions, diag);
+                                m.push_diagnostic_ion(diag);
                             }
                         }
                     }
@@ -594,20 +681,21 @@ impl ModificationRegistry {
                     }
                     b"modification_site" => {
                         if let Some(ref mut m) = cur_mod {
-                            m.push_site_from_attrs(e)?;
+                            m.enter_site_from_attrs(e)?;
+                            m.cur_sites.clear();
                         }
                     }
                     b"neutralloss" => {
                         if let Some(ref mut m) = cur_mod {
                             if let Some(loss) = parse_comp_or_mass_attr(e)? {
-                                push_unique_mass(&mut m.neutral_losses, loss);
+                                m.push_neutral_loss(loss);
                             }
                         }
                     }
                     b"diagnostic" => {
                         if let Some(ref mut m) = cur_mod {
                             if let Some(diag) = parse_comp_or_mass_attr(e)? {
-                                push_unique_mass(&mut m.diagnostic_ions, diag);
+                                m.push_diagnostic_ion(diag);
                             }
                         }
                     }
@@ -627,6 +715,11 @@ impl ModificationRegistry {
                             if !trimmed.is_empty() {
                                 m.position = ModPosition::from_mq_str(trimmed)?;
                             }
+                        }
+                    }
+                    b"modification_site" => {
+                        if let Some(ref mut m) = cur_mod {
+                            m.cur_sites.clear();
                         }
                     }
                     b"modification" => {
@@ -707,8 +800,11 @@ struct PendingMod {
     explicit_mass: Option<f64>,
     position: ModPosition,
     sites: Vec<u8>,
+    cur_sites: Vec<u8>,
     neutral_losses: Vec<f64>,
     diagnostic_ions: Vec<f64>,
+    site_neutral_losses: Vec<(u8, Vec<f64>)>,
+    site_diagnostic_ions: Vec<(u8, Vec<f64>)>,
 }
 
 impl PendingMod {
@@ -747,12 +843,16 @@ impl PendingMod {
             explicit_mass,
             position,
             sites: Vec::new(),
+            cur_sites: Vec::new(),
             neutral_losses: Vec::new(),
             diagnostic_ions: Vec::new(),
+            site_neutral_losses: Vec::new(),
+            site_diagnostic_ions: Vec::new(),
         })
     }
 
-    fn push_site_from_attrs(&mut self, e: &BytesStart<'_>) -> Result<(), CoreError> {
+    fn enter_site_from_attrs(&mut self, e: &BytesStart<'_>) -> Result<(), CoreError> {
+        self.cur_sites.clear();
         for attr_res in e.attributes() {
             let attr = attr_res?;
             if attr.key.local_name().as_ref() == b"site" {
@@ -761,10 +861,37 @@ impl PendingMod {
                     if !self.sites.contains(&b) {
                         self.sites.push(b);
                     }
+                    if !self.cur_sites.contains(&b) {
+                        self.cur_sites.push(b);
+                    }
+                    if !self.site_neutral_losses.iter().any(|(s, _)| *s == b) {
+                        self.site_neutral_losses.push((b, Vec::new()));
+                    }
+                    if !self.site_diagnostic_ions.iter().any(|(s, _)| *s == b) {
+                        self.site_diagnostic_ions.push((b, Vec::new()));
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    fn push_neutral_loss(&mut self, loss: f64) {
+        push_unique_mass(&mut self.neutral_losses, loss);
+        for &b in &self.cur_sites {
+            if let Some((_, vec)) = self.site_neutral_losses.iter_mut().find(|(s, _)| *s == b) {
+                push_unique_mass(vec, loss);
+            }
+        }
+    }
+
+    fn push_diagnostic_ion(&mut self, diag: f64) {
+        push_unique_mass(&mut self.diagnostic_ions, diag);
+        for &b in &self.cur_sites {
+            if let Some((_, vec)) = self.site_diagnostic_ions.iter_mut().find(|(s, _)| *s == b) {
+                push_unique_mass(vec, diag);
+            }
+        }
     }
 
     fn commit_into(mut self, reg: &mut ModificationRegistry) -> Result<(), CoreError> {
@@ -785,6 +912,8 @@ impl PendingMod {
             sites: self.sites,
             neutral_losses: self.neutral_losses,
             diagnostic_ions: self.diagnostic_ions,
+            site_neutral_losses: self.site_neutral_losses,
+            site_diagnostic_ions: self.site_diagnostic_ions,
         });
         Ok(())
     }
@@ -793,6 +922,19 @@ impl PendingMod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_acetyl_k_defaults_to_not_cterm_matching_stock_modifications_xml() {
+        let reg = ModificationRegistry::builtin_defaults();
+        let kac = reg.get_by_title("Acetyl (K)").expect("Acetyl (K)");
+        assert_eq!(kac.position, ModPosition::NotCterm);
+        let ox = reg.get_by_title("Oxidation (M)").expect("Oxidation (M)");
+        assert!(
+            ox.neutral_losses.is_empty(),
+            "Stock modifications.xml Oxidation (M) has empty <neutralloss_collection />, got {:?}",
+            ox.neutral_losses
+        );
+    }
 
     #[test]
     fn builtin_defaults_contain_standard_mods_kptms_tmt_itraq_and_silac() {
@@ -812,25 +954,44 @@ mod tests {
                 ModPosition::ProteinNterm,
                 b"-",
             ),
-            ("Acetyl (K)", 42.0105647, ModPosition::Anywhere, b"K"),
+            ("Acetyl (K)", 42.0105647, ModPosition::NotCterm, b"K"),
             ("Deamidation (NQ)", 0.9840156, ModPosition::Anywhere, b"NQ"),
             ("Phospho (STY)", 79.9663309, ModPosition::Anywhere, b"STY"),
             ("Gln->pyro-Glu", -17.0265491, ModPosition::AnyNterm, b"Q"),
             ("Glu->pyro-Glu", -18.0105647, ModPosition::AnyNterm, b"E"),
             ("GlyGly (K)", 114.0429274, ModPosition::Anywhere, b"K"),
-            ("Lactyl (K)", 72.0211294, ModPosition::Anywhere, b"K"),
-            ("La (K)", 72.0211294, ModPosition::Anywhere, b"K"),
-            ("2-OHib (K)", 86.0367794, ModPosition::Anywhere, b"K"),
-            ("Khib (K)", 86.0367794, ModPosition::Anywhere, b"K"),
-            ("Kbhb (K)", 86.0367794, ModPosition::Anywhere, b"K"),
-            ("Crotonyl (K)", 68.0262148, ModPosition::Anywhere, b"K"),
-            ("Crotony(K)", 68.0262148, ModPosition::Anywhere, b"K"),
-            ("Succinyl (K)", 100.0160440, ModPosition::Anywhere, b"K"),
-            ("Succ(K)", 100.0160440, ModPosition::Anywhere, b"K"),
-            ("Malonyl (K)", 86.0003939, ModPosition::Anywhere, b"K"),
-            ("Glutaryl (K)", 114.0316941, ModPosition::Anywhere, b"K"),
-            ("Propionyl (K)", 56.0262148, ModPosition::Anywhere, b"K"),
-            ("Butyryl (K)", 70.0418648, ModPosition::Anywhere, b"K"),
+            ("Lactyl (K)", 72.0211294, ModPosition::NotCterm, b"K"),
+            ("La (K)", 72.0211294, ModPosition::NotCterm, b"K"),
+            ("2-OHib (K)", 86.0367794, ModPosition::NotCterm, b"K"),
+            ("Khib (K)", 86.0367794, ModPosition::NotCterm, b"K"),
+            (
+                "2-hydroxyisobutyryl (K)",
+                86.0367794,
+                ModPosition::NotCterm,
+                b"K",
+            ),
+            ("Kbhb (K)", 86.0367794, ModPosition::NotCterm, b"K"),
+            (
+                "beta-hydroxybutyryl (K)",
+                86.0367794,
+                ModPosition::NotCterm,
+                b"K",
+            ),
+            (
+                "β-hydroxybutyryl (K)",
+                86.0367794,
+                ModPosition::NotCterm,
+                b"K",
+            ),
+            ("Crotonyl (K)", 68.0262148, ModPosition::NotCterm, b"K"),
+            ("Crotony(K)", 68.0262148, ModPosition::NotCterm, b"K"),
+            ("Kcr (K)", 68.0262148, ModPosition::NotCterm, b"K"),
+            ("Succinyl (K)", 100.0160440, ModPosition::NotCterm, b"K"),
+            ("Succ(K)", 100.0160440, ModPosition::NotCterm, b"K"),
+            ("Malonyl (K)", 86.0003939, ModPosition::NotCterm, b"K"),
+            ("Glutaryl (K)", 114.0316941, ModPosition::NotCterm, b"K"),
+            ("Propionyl (K)", 56.0262148, ModPosition::NotCterm, b"K"),
+            ("Butyryl (K)", 70.0418648, ModPosition::NotCterm, b"K"),
             ("Formyl (K)", 27.9949146, ModPosition::Anywhere, b"K"),
             ("Benzoyl (K)", 104.0262148, ModPosition::Anywhere, b"K"),
             ("TMT6plex-Lys126", 229.1629321, ModPosition::Anywhere, b"K"),
@@ -952,5 +1113,73 @@ mod tests {
             "failed XML merge must roll back completely"
         );
         assert!(reg.get_by_title("AtomicFirst (K)").is_none());
+    }
+
+    #[test]
+    fn phospho_sty_emits_site_specific_py_diagnostic_only_on_tyrosine_and_xml_preserves_per_site_ions(
+    ) {
+        let reg = ModificationRegistry::builtin_defaults();
+        let phos = reg.get_by_title("Phospho (STY)").expect("Phospho (STY)");
+        // Stock `conf/modifications.xml`: H(3) O(4) P neutral loss (97.9768956 Da) on S, T, AND Y;
+        // diagnostic `pY` = C(8) H(10) O(4) N P (215.034770 Da neutral -> 216.042046 Da MH+) ONLY on Y!
+        for aa in *b"STY" {
+            let nls = phos.neutral_losses_for_site(aa);
+            assert_eq!(
+                nls.len(),
+                1,
+                "expected 1 neutral loss for Phospho on {}",
+                aa as char
+            );
+            assert!((nls[0] - 97.9768956).abs() < 1e-4);
+        }
+        assert!(
+            phos.diagnostic_ions_for_site(b'S').is_empty(),
+            "Phospho (S) must NOT emit pY diagnostic ion"
+        );
+        assert!(
+            phos.diagnostic_ions_for_site(b'T').is_empty(),
+            "Phospho (T) must NOT emit pY diagnostic ion"
+        );
+        let py_diags = phos.diagnostic_ions_for_site(b'Y');
+        assert_eq!(py_diags.len(), 1, "Phospho (Y) must emit pY diagnostic ion");
+        assert!(
+            (py_diags[0] - 215.0347696).abs() < 1e-4,
+            "expected pY neutral mass 215.03477 Da, got {}",
+            py_diags[0]
+        );
+
+        // Also verify XML parsing preserves per-site <diagnostic_collection> & <neutralloss_collection>
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<modifications>
+   <modification title="Phospho (STY)" composition="H O(3) P">
+      <position>anywhere</position>
+      <modification_site site="S">
+         <neutralloss_collection>
+            <neutralloss name="H3O4P" composition="H(3) O(4) P" />
+         </neutralloss_collection>
+         <diagnostic_collection />
+      </modification_site>
+      <modification_site site="T">
+         <neutralloss_collection>
+            <neutralloss name="H3O4P" composition="H(3) O(4) P" />
+         </neutralloss_collection>
+         <diagnostic_collection />
+      </modification_site>
+      <modification_site site="Y">
+         <neutralloss_collection>
+            <neutralloss name="H3O4P" composition="H(3) O(4) P" />
+         </neutralloss_collection>
+         <diagnostic_collection>
+            <diagnostic name="C(8) H(10) O(4) N P" shortname="pY" composition="C(8) H(10) O(4) N P" />
+         </diagnostic_collection>
+      </modification_site>
+   </modification>
+</modifications>"#;
+        let xml_reg = ModificationRegistry::from_xml_str(xml).expect("parse phospho xml");
+        let xp = xml_reg.get_by_title("Phospho (STY)").expect("Phospho");
+        assert!(xp.diagnostic_ions_for_site(b'S').is_empty());
+        assert!(xp.diagnostic_ions_for_site(b'T').is_empty());
+        assert_eq!(xp.diagnostic_ions_for_site(b'Y').len(), 1);
+        assert!((xp.diagnostic_ions_for_site(b'Y')[0] - 215.0347696).abs() < 1e-4);
     }
 }

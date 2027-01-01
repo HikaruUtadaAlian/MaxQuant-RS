@@ -37,6 +37,8 @@ enum Commands {
         output_dir: Option<PathBuf>,
         #[arg(long)]
         brute_force_verify: bool,
+        #[arg(long)]
+        diagnostics_dir: Option<PathBuf>,
     },
     /// Validate `mqpar.xml` and print planned execution stages
     Dryrun { mqpar: PathBuf },
@@ -65,6 +67,7 @@ fn main() -> Result<()> {
             thermo_parser,
             output_dir,
             brute_force_verify,
+            diagnostics_dir,
         }) => {
             let summary = execute_pipeline(&RunOptions {
                 mqpar_path: mqpar,
@@ -73,6 +76,7 @@ fn main() -> Result<()> {
                 thermo_parser,
                 output_dir_override: output_dir,
                 brute_force_verify,
+                diagnostics_dir,
             })?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }

@@ -108,12 +108,12 @@ pub fn localize_entry_ptm_sites(
     let mut res_fixed = vec![false; len];
     let mut base_res_deltas = vec![0.0_f64; len];
     let mut base_dep_losses: Vec<(usize, f64)> = Vec::new();
-    let mut diag_mzs: Vec<f64> = Vec::new();
-    let mut push_diag = |d_neutral: f64| {
+    let mut base_diag_mzs: Vec<f64> = Vec::new();
+    let push_unique_diag = |out: &mut Vec<f64>, d_neutral: f64| {
         if d_neutral > 0.0 {
             let mz = d_neutral + MASS_PROTON;
-            if !diag_mzs.iter().any(|&x| (x - mz).abs() < 1e-6) {
-                diag_mzs.push(mz);
+            if !out.iter().any(|&x| (x - mz).abs() < 1e-6) {
+                out.push(mz);
             }
         }
     };
@@ -126,35 +126,25 @@ pub fn localize_entry_ptm_sites(
             if fmod.matches_nterm(pep.can_be_protein_nterm, first_aa) {
                 nterm_delta += fmod.delta_mass;
                 nterm_fixed = true;
-                for &d in &fmod.diagnostic_ions {
-                    push_diag(d);
-                }
             }
         } else if fmod.is_cterm_mod() {
             if fmod.matches_cterm(pep.can_be_protein_cterm, last_aa) {
                 cterm_delta += fmod.delta_mass;
                 cterm_fixed = true;
-                for &d in &fmod.diagnostic_ions {
-                    push_diag(d);
-                }
             }
         } else {
-            let mut any_hit = false;
             for (i, &aa) in seq.iter().enumerate() {
                 if fmod.matches_residue(aa, i, len) {
-                    any_hit = true;
                     base_res_deltas[i] += fmod.delta_mass;
                     res_fixed[i] = true;
-                    for &nl in &fmod.neutral_losses {
+                    for &nl in fmod.neutral_losses_for_site(aa) {
                         if nl > 0.0 {
                             base_dep_losses.push((i, nl));
                         }
                     }
-                }
-            }
-            if any_hit {
-                for &d in &fmod.diagnostic_ions {
-                    push_diag(d);
+                    for &d in fmod.diagnostic_ions_for_site(aa) {
+                        push_unique_diag(&mut base_diag_mzs, d);
+                    }
                 }
             }
         }
@@ -187,7 +177,7 @@ pub fn localize_entry_ptm_sites(
         return None;
     }
 
-    let mut swappable_other_at: Vec<Option<(f64, Vec<f64>)>> = vec![None; len];
+    let mut swappable_other_at: Vec<Option<&ModificationDef>> = vec![None; len];
     for placement in entry_mods {
         if placement.mod_id == target_mod.id && (placement.pos as usize) < len {
             continue;
@@ -203,44 +193,35 @@ pub fn localize_entry_ptm_sites(
         if placement.pos == MOD_POS_NTERM {
             if !nterm_fixed {
                 nterm_delta = vmod.delta_mass;
-                for &d in &vmod.diagnostic_ions {
-                    push_diag(d);
-                }
             }
         } else if placement.pos == MOD_POS_CTERM {
             if !cterm_fixed {
                 cterm_delta = vmod.delta_mass;
-                for &d in &vmod.diagnostic_ions {
-                    push_diag(d);
-                }
             }
         } else {
             let idx = placement.pos as usize;
             if idx < len && !res_fixed[idx] {
-                for &d in &vmod.diagnostic_ions {
-                    push_diag(d);
-                }
                 let can_joint_swap = target_mod.matches_residue(seq[idx], idx, len)
                     && initial_target_positions
                         .iter()
                         .all(|&tp| vmod.matches_residue(seq[tp], tp, len));
                 if can_joint_swap {
-                    swappable_other_at[idx] = Some((vmod.delta_mass, vmod.neutral_losses.clone()));
+                    swappable_other_at[idx] = Some(vmod);
                 } else {
                     other_var_occupied[idx] = true;
                     base_res_deltas[idx] = vmod.delta_mass;
-                    for &nl in &vmod.neutral_losses {
+                    let aa = seq[idx];
+                    for &nl in vmod.neutral_losses_for_site(aa) {
                         if nl > 0.0 {
                             base_dep_losses.push((idx, nl));
                         }
                     }
+                    for &d in vmod.diagnostic_ions_for_site(aa) {
+                        push_unique_diag(&mut base_diag_mzs, d);
+                    }
                 }
             }
         }
-    }
-
-    for &d in &target_mod.diagnostic_ions {
-        push_diag(d);
     }
 
     // 4. All eligible candidate residue positions for `target_mod`
@@ -268,23 +249,30 @@ pub fn localize_entry_ptm_sites(
 
     let mut work_deltas = base_res_deltas.clone();
     let mut work_losses = base_dep_losses.clone();
+    let mut work_diags = base_diag_mzs.clone();
     let mut ions = TheoreticalIons::default();
 
     let mut score_subset = |chosen_cand_indices: &[usize]| -> f64 {
         work_deltas.copy_from_slice(&base_res_deltas);
         work_losses.clear();
         work_losses.extend_from_slice(&base_dep_losses);
+        work_diags.clear();
+        work_diags.extend_from_slice(&base_diag_mzs);
         let mut chosen_res = [false; 256];
         for &c_idx in chosen_cand_indices {
             let res_pos = cand_positions[c_idx];
             if res_pos < chosen_res.len() {
                 chosen_res[res_pos] = true;
             }
+            let aa = seq[res_pos];
             work_deltas[res_pos] = target_mod.delta_mass;
-            for &nl in &target_mod.neutral_losses {
+            for &nl in target_mod.neutral_losses_for_site(aa) {
                 if nl > 0.0 {
                     work_losses.push((res_pos, nl));
                 }
+            }
+            for &d in target_mod.diagnostic_ions_for_site(aa) {
+                push_unique_diag(&mut work_diags, d);
             }
         }
         // Place any co-resident swappable variable PTMs: stay on original site if unchosen,
@@ -294,17 +282,21 @@ pub fn localize_entry_ptm_sites(
             .copied()
             .filter(|&tp| tp >= chosen_res.len() || !chosen_res[tp]);
         for (orig_pos, slot_opt) in swappable_other_at.iter().enumerate() {
-            if let Some((other_delta, other_losses)) = slot_opt {
+            if let Some(other_mod) = slot_opt {
                 let dest_pos = if orig_pos < chosen_res.len() && chosen_res[orig_pos] {
                     vacated_targets.next().unwrap_or(orig_pos)
                 } else {
                     orig_pos
                 };
-                work_deltas[dest_pos] = *other_delta;
-                for &nl in other_losses {
+                let dest_aa = seq[dest_pos];
+                work_deltas[dest_pos] = other_mod.delta_mass;
+                for &nl in other_mod.neutral_losses_for_site(dest_aa) {
                     if nl > 0.0 {
                         work_losses.push((dest_pos, nl));
                     }
+                }
+                for &d in other_mod.diagnostic_ions_for_site(dest_aa) {
+                    push_unique_diag(&mut work_diags, d);
                 }
             }
         }
@@ -314,7 +306,7 @@ pub fn localize_entry_ptm_sites(
             nterm_delta,
             cterm_delta,
             &work_losses,
-            &diag_mzs,
+            &work_diags,
             cfg,
             &mut ions,
         );
@@ -806,5 +798,91 @@ mod tests {
                 sp.residue_offset
             );
         }
+    }
+
+    #[test]
+    fn phospho_localization_uses_primary_y_star_ions_to_resolve_isomer_without_intact_y() {
+        use mq_core::chem::{aa_monoisotopic_mass, MASS_WATER};
+
+        // AASATVAR: S at pos 2, T at pos 4. Place Phospho on T4, and provide ONLY site-determining
+        // y_4* (TVAR - H3PO4), y_5* (ATVAR - H3PO4), b_5* (AASAT - H3PO4), b_6* (AASATV - H3PO4)
+        // with ZERO intact b/y peaks. Only T4-phospho generates y_4* & y_5*, so T4 must win > 0.90!
+        let fasta = ">sp|P00200|PHOS_LOC\nMAASATVAR\n";
+        let arena = ProteinArena::from_fasta_str(fasta, None, false, None).expect("arena");
+        let reg = ModificationRegistry::builtin_defaults();
+        let phos = reg.get_by_title("Phospho (STY)").expect("phos").clone();
+        let params = DigestAndModParams {
+            max_missed_cleavages: 0,
+            min_peptide_len: 7,
+            max_n_mods: 1,
+            variable_mods: vec![phos.clone()],
+            ..DigestAndModParams::default()
+        };
+        let db = DatabaseIndex::build(&arena, &params);
+        let entry = db
+            .entries
+            .iter()
+            .find(|e| {
+                db.peptide_sequence(&arena, e.peptide_id) == b"AASATVAR"
+                    && db.entry_mods(e).len() == 1
+                    && db.entry_mods(e)[0].pos == 4
+            })
+            .expect("AASAT(ph)VAR");
+
+        let h3po4 = phos.neutral_losses_for_site(b'T')[0];
+        let y4_intact = aa_monoisotopic_mass(b'T').unwrap()
+            + phos.delta_mass
+            + aa_monoisotopic_mass(b'V').unwrap()
+            + aa_monoisotopic_mass(b'A').unwrap()
+            + aa_monoisotopic_mass(b'R').unwrap()
+            + MASS_WATER
+            + MASS_PROTON;
+        let y5_intact = y4_intact + aa_monoisotopic_mass(b'A').unwrap();
+        let mut mzs = vec![
+            y4_intact - h3po4,
+            y4_intact - h3po4 - MASS_WATER,
+            y5_intact - h3po4,
+            y5_intact - h3po4 - MASS_WATER,
+        ];
+        mzs.sort_by(f64::total_cmp);
+
+        let spec = PreparedMs2Spectrum {
+            scan_number: ScanNumber(200),
+            rt_min: 10.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            precursor_mz: (entry.neutral_mass + 2.0 * MASS_PROTON) / 2.0,
+            precursor_charge: 2,
+            precursor_neutral_mass: entry.neutral_mass,
+            precursor_intensity: 1e6,
+            inv_k0: None,
+            mzs: mzs.clone(),
+            intensities: vec![50_000.0; mzs.len()],
+            topx_ranks: vec![0; mzs.len()],
+        };
+        let ms2_params = MsmsAnalyzerParams::default_ftms();
+        let loc = localize_entry_ptm_sites(
+            &db,
+            &arena,
+            &params,
+            &reg,
+            entry,
+            &phos,
+            &spec,
+            &ms2_params,
+            true,
+        )
+        .expect("phospho loc");
+        let p_t4 = loc
+            .site_probs
+            .iter()
+            .find(|s| s.residue_offset == 4)
+            .expect("T4")
+            .prob;
+        assert!(
+            p_t4 > 0.90,
+            "T4 must be localized > 0.90 via primary y_4*/y_5* ions alone, got {:?}",
+            loc.site_probs
+        );
     }
 }

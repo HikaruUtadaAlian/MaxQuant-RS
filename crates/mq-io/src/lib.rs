@@ -17,5 +17,8 @@ pub use apl::{
 pub use bruker_tdf::read_bruker_tdf_dir;
 pub use error::IoError;
 pub use mzml::{read_mzml_path, read_mzml_reader};
-pub use spectrum::{centroid_profile_peaks, FragMethod, MassAnalyzer, MsLevel, MsScan, RawRun};
+pub use spectrum::{
+    centroid_profile_peaks, detect_peaks_simple_mq, FragMethod, MassAnalyzer, MsLevel, MsScan,
+    ProfilePeakDetection, RawRun,
+};
 pub use thermo_raw::{read_run_auto, read_thermo_raw_streaming};

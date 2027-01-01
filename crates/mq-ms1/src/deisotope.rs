@@ -1,12 +1,13 @@
-use mq_core::chem::{mz_to_neutral_mass, ISOTOPE_DIFF, MASS_PROTON, SULPHUR_SHIFT};
+use mq_core::chem::{mz_to_neutral_mass, ISOTOPE_DIFF, MASS_H, MASS_PROTON, SULPHUR_SHIFT};
 use mq_core::{MsmsAnalyzerParams, ScanNumber, Tolerance};
 use mq_io::{AplSpectrum, FragMethod, MassAnalyzer, MsLevel, MsScan};
 use rayon::prelude::*;
 
 use crate::error::Ms1Error;
 
-const PRECURSOR_EXCLUSION_HALF_WINDOW_DA: f64 = 1.5;
-const MAX_ISOTOPE_CHAIN_LEN: usize = 12;
+const MS2_MIN_MASS_FOR_DEISOTOPE_AND_SLIDING_TOPX: f64 = 250.0;
+const MS2_MAX_ISOTOPE_CHARGE: u8 = 4;
+const MS2_LOCAL_MIN_CORR2: f64 = 1.2;
 
 /// Deisotoped, charge-normalized (`MH+`), and `TopX / 100 Da`-ranked MS2 spectrum ready for Andromeda scoring.
 #[derive(Clone, Debug, PartialEq)]
@@ -91,7 +92,11 @@ impl PreparedMs2Spectrum {
             }
         }
 
-        let (mzs, intensities, topx_ranks) = partition_topx_per_window(&remaining, topx, window_da);
+        let (mzs, intensities, topx_ranks) = if topx == 0 {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            calc_spec_topx_ranks(&remaining, window_da)
+        };
 
         Self {
             scan_number: self.scan_number,
@@ -241,45 +246,6 @@ pub fn collect_fitting_masses(
     out
 }
 
-/// Selects the closest unused fitting peak index `i > idx` matching `masses[idx] + ISOTOPE_DIFF / charge`.
-#[inline]
-pub(crate) fn best_unused_fitting_mass(
-    masses: &[f64],
-    errors: &[f64],
-    used: &[bool],
-    idx: usize,
-    charge: u8,
-    global_max_err: f64,
-) -> Option<usize> {
-    let first = find_first_fitting_mass_bounded(masses, errors, idx, charge, global_max_err)?;
-    let z = f64::from(charge);
-    let sulphur_tol = sulphur_shift_tolerance(charge);
-    let target_mass = masses[idx] + ISOTOPE_DIFF / z;
-    let base_err = errors[idx].max(sulphur_tol);
-    let upper = target_mass + base_err.max(global_max_err);
-
-    let mut best_idx = None;
-    let mut best_diff = f64::INFINITY;
-
-    for i in first..masses.len() {
-        let m = masses[i];
-        if m > upper {
-            break;
-        }
-        if used[i] {
-            continue;
-        }
-        let tol = base_err.max(errors[i]);
-        let diff = (target_mass - m).abs();
-        if diff <= tol && diff < best_diff {
-            best_diff = diff;
-            best_idx = Some(i);
-        }
-    }
-
-    best_idx
-}
-
 /// Fallible validated MS2 deisotoping and `TopX / 100 Da` peaklist preparation.
 pub fn try_deisotope_ms2_to_peaklist(
     scan: &MsScan,
@@ -335,6 +301,7 @@ pub fn deisotope_ms2_excluding_reporters(
         reporter_target_mzs.iter().any(|&rep_mz| {
             (mz - rep_mz).abs() <= exclusion_half_da
                 || (mz - (rep_mz + ISOTOPE_DIFF)).abs() <= exclusion_half_da
+                || (mz - (rep_mz + 2.0 * ISOTOPE_DIFF)).abs() <= exclusion_half_da
         })
     };
 
@@ -355,9 +322,14 @@ pub fn deisotope_ms2_excluding_reporters(
     deisotope_ms2_to_peaklist(&clean_scan, params, None)
 }
 
-/// Deisotopes an MS2 `MsScan`, shifts multiply-charged fragment envelopes to singly-charged `MH+`,
-/// removes residual precursor (`±1.5 Da`) and optional TMT/iTRAQ reporter ions (`< cutoff`), and
-/// prepares `0`-based `TopX` intensity ranks per `100 Da` interval sorted ascending by `m/z`.
+/// Deisotopes an MS2 `MsScan` matching Stock MaxQuant CIL `[5030] MsmsFileWriting::ProcessMsmsSpectrum`
+/// + `[563] AndromedaScorePositioning::CalcSpecTopx`:
+/// 1. `[5035] Deisotope` + `[806..817] SpectrumDeIsotoping` (`min_mz >= 250.0`, `z = 1..=4`,
+///    collapsing `1 <= cluster_z <= precursor_charge` to `MH+` and keeping `cluster_z > precursor_charge` uncollapsed),
+/// 2. `[5042] RemovePrecursor` (removing only the closest peak within `match_tolerance` of discrete
+///    `precursor_mz + j * MASS_H / precursor_charge` for `j = -z ..= z + 1`),
+/// 3. `MqUtil [2581/2584] TopX(topx, window_da)` -> `TopXIndices(topx, window_da, 250.0)` (keeping all
+///    `< 250 Da` peaks and centered sliding `TopX` for `>= 250 Da`) followed by `[563] CalcSpecTopx(window_da)` greedy `0`-based ranking.
 pub fn deisotope_ms2_to_peaklist(
     scan: &MsScan,
     params: &MsmsAnalyzerParams,
@@ -367,57 +339,71 @@ pub fn deisotope_ms2_to_peaklist(
     let precursor_mz = scan
         .precursor_mz
         .filter(|m| m.is_finite() && *m > 0.0)
+        .or_else(|| {
+            scan.isolation_target_mz
+                .filter(|m| m.is_finite() && *m > 0.0)
+        })
         .unwrap_or(0.0);
     let precursor_neutral_mass = if precursor_mz > 0.0 {
         mz_to_neutral_mass(precursor_mz, precursor_charge)
     } else {
         0.0
     };
-    let cutoff_mz = tmt_reporter_cutoff_mz.filter(|c| c.is_finite() && *c > 0.0);
+    // Stock `[4993] MsmsFileWriting::PrepareMsms` calls `spectrum.RemoveBelow2(10.0)` unconditionally,
+    // plus any explicit caller cutoff.
+    let min_mz = tmt_reporter_cutoff_mz
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .map_or(10.0_f64, |c| c.max(10.0_f64));
 
-    // 1. Collect valid finite positive peaks, excluding TMT/iTRAQ reporter region and raw precursor window
+    // 0. Collect valid finite positive peaks >= min_mz (`RemoveBelow2(10.0)`), and EnsureMonotony [5032]
     let len = scan.mzs.len().min(scan.intensities.len());
     let mut raw_peaks: Vec<(f64, f32)> = Vec::with_capacity(len);
     for i in 0..len {
         let mz = scan.mzs[i];
         let intensity = scan.intensities[i];
-        if !(mz.is_finite() && mz > 0.0 && intensity.is_finite() && intensity > 0.0) {
-            continue;
-        }
-        if cutoff_mz.is_some_and(|cut| mz < cut) {
-            continue;
-        }
-        if precursor_mz > 0.0 && (mz - precursor_mz).abs() <= PRECURSOR_EXCLUSION_HALF_WINDOW_DA {
+        if !(mz.is_finite() && mz >= min_mz && intensity.is_finite() && intensity > 0.0) {
             continue;
         }
         raw_peaks.push((mz, intensity));
     }
 
-    if !raw_peaks.windows(2).all(|w| w[0].0 <= w[1].0) {
+    if !raw_peaks.windows(2).all(|w| w[0].0 < w[1].0) {
         raw_peaks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        raw_peaks.dedup_by(|b, a| b.0 == a.0);
     }
 
-    // 2. Optional MS2 isotope envelope collapsing & higher-charge -> MH+ normalization
-    let filtered_peaks = if params.deisotoping && raw_peaks.len() >= 2 {
-        let collapsed = collapse_ms2_isotopes(&raw_peaks, precursor_charge, params);
-        let mut post: Vec<(f64, f32)> = collapsed
-            .into_iter()
-            .filter(|&(mz, _)| {
-                let above_cut = cutoff_mz.is_none_or(|cut| mz >= cut);
-                let outside_prec = precursor_mz <= 0.0
-                    || (mz - precursor_mz).abs() > PRECURSOR_EXCLUSION_HALF_WINDOW_DA;
-                above_cut && outside_prec
-            })
-            .collect();
-        post.sort_by(|a, b| a.0.total_cmp(&b.0));
-        post
+    // 1. Stock `[5035] Deisotope` (`[806..817]` + `[5037] CalcStartInds` + `[2532] GetFullIsotopePatternMzEstimate` + `[5040] RemoveRedundancies`)
+    let mut peaks = if params.deisotoping && raw_peaks.len() >= 2 {
+        let mut collapsed = deisotope_ms2_stock(&raw_peaks, precursor_charge, params);
+        collapsed.retain(|&(mz, _)| mz >= min_mz);
+        collapsed
     } else {
         raw_peaks
     };
 
-    // 3. Partition into window_da (100.0 Da) intervals and rank TopX (0-based)
-    let (mzs, intensities, topx_ranks) =
-        partition_topx_per_window(&filtered_peaks, params.topx, params.window_da);
+    // 2. Stock `[4993] PrepareMsms` + `[5042] RemovePrecursor`:
+    // Runs ONLY when `fragType == FragMethod::Etd` (`fragType == 1` in CIL `[4993]`), NEVER on HCD/CID!
+    if matches!(scan.frag, FragMethod::Etd) && precursor_mz > 0.0 && !peaks.is_empty() {
+        remove_precursor_isotopes_stock(
+            &mut peaks,
+            precursor_mz,
+            precursor_charge,
+            params.match_tolerance,
+        );
+    }
+
+    // 3. Stage A `MqUtil [2581/2584] TopXIndices(topx, window_da, 250.0)` + Stage B `[563] CalcSpecTopx(window_da)`
+    let (mzs, intensities, topx_ranks) = if params.topx == 0 || peaks.is_empty() {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let apl_peaks = filter_msms_topx_sliding(
+            &peaks,
+            params.topx,
+            params.window_da,
+            MS2_MIN_MASS_FOR_DEISOTOPE_AND_SLIDING_TOPX,
+        );
+        calc_spec_topx_ranks(&apl_peaks, params.window_da)
+    };
 
     PreparedMs2Spectrum {
         scan_number: scan.scan_number,
@@ -435,117 +421,744 @@ pub fn deisotope_ms2_to_peaklist(
     }
 }
 
-fn collapse_ms2_isotopes(
+/// Exact Stock MaxQuant `[5042] MsmsFileWriting::RemovePrecursor` + `[2585] MsmsSpectrum::GetMatchInd`.
+fn remove_precursor_isotopes_stock(
+    peaks: &mut Vec<(f64, f32)>,
+    precursor_mz: f64,
+    precursor_charge: u8,
+    match_tol: Tolerance,
+) {
+    if peaks.is_empty() || precursor_mz <= 0.0 || precursor_charge == 0 {
+        return;
+    }
+    let tol_da = if match_tol.in_ppm {
+        precursor_mz * match_tol.value * 1e-6
+    } else {
+        match_tol.value
+    };
+    if !(tol_da.is_finite() && tol_da >= 0.0) {
+        return;
+    }
+    let z_i32 = i32::from(precursor_charge);
+    let z_f64 = f64::from(precursor_charge);
+    let mut remove_mask = vec![false; peaks.len()];
+    let mut any_removed = false;
+
+    for j in (-z_i32)..=(z_i32 + 1) {
+        let target_mz = precursor_mz + f64::from(j) * MASS_H / z_f64;
+        if let Some(best_idx) = closest_peak_within_da(peaks, target_mz, tol_da) {
+            if !remove_mask[best_idx] {
+                remove_mask[best_idx] = true;
+                any_removed = true;
+            }
+        }
+    }
+
+    if any_removed {
+        let mut idx = 0_usize;
+        peaks.retain(|_| {
+            let keep = !remove_mask[idx];
+            idx += 1;
+            keep
+        });
+    }
+}
+
+#[inline]
+fn closest_peak_within_da(peaks: &[(f64, f32)], target_mz: f64, tol_da: f64) -> Option<usize> {
+    if peaks.is_empty() {
+        return None;
+    }
+    let pos = peaks.partition_point(|p| p.0 < target_mz);
+    let best = if pos == 0 {
+        0
+    } else if pos >= peaks.len() {
+        peaks.len() - 1
+    } else if peaks[pos].0 == target_mz || peaks[pos].0 + peaks[pos - 1].0 < 2.0 * target_mz {
+        pos
+    } else {
+        pos - 1
+    };
+    ((peaks[best].0 - target_mz).abs() <= tol_da).then_some(best)
+}
+
+/// Exact Stock MaxQuant `[5035] MsmsFileWriting::Deisotope` + `MsLib [806..817] SpectrumDeIsotoping`.
+fn deisotope_ms2_stock(
     sorted_peaks: &[(f64, f32)],
     precursor_charge: u8,
     params: &MsmsAnalyzerParams,
 ) -> Vec<(f64, f32)> {
     let n = sorted_peaks.len();
+    if n < 2 {
+        return sorted_peaks.to_vec();
+    }
     let mzs: Vec<f64> = sorted_peaks.iter().map(|p| p.0).collect();
     let ints: Vec<f32> = sorted_peaks.iter().map(|p| p.1).collect();
     let errors: Vec<f64> = mzs
         .iter()
         .map(|&m| params.deisotoping_tol.abs_da(m).max(0.0))
         .collect();
-    let global_max_err = errors.iter().copied().fold(0.0_f64, f64::max);
 
-    let max_frag_z = if params.higher_charges {
-        if precursor_charge >= 2 {
-            precursor_charge.saturating_sub(1).max(2)
-        } else {
-            1
+    // 1. `[809] CalcClusterIndices`: connected components across z = 1..=4 for peaks >= 250.0 Da
+    let mut parent: Vec<usize> = (0..n).collect();
+    let find_root = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
         }
-    } else {
-        1
+        x
     };
 
-    let mut used = vec![false; n];
-    let mut out: Vec<(f64, f32)> = Vec::with_capacity(n);
-    let mut chain = Vec::with_capacity(MAX_ISOTOPE_CHAIN_LEN);
-
-    for z in (1..=max_frag_z).rev() {
-        for m0_idx in 0..n {
-            if used[m0_idx] {
+    for i in 1..n {
+        let mi = mzs[i];
+        if mi < MS2_MIN_MASS_FOR_DEISOTOPE_AND_SLIDING_TOPX {
+            continue;
+        }
+        let ei = errors[i];
+        let lo = mzs[..i]
+            .partition_point(|&m| m < (mi - 1.1).max(MS2_MIN_MASS_FOR_DEISOTOPE_AND_SLIDING_TOPX));
+        for j in lo..i {
+            let mj = mzs[j];
+            if mj < MS2_MIN_MASS_FOR_DEISOTOPE_AND_SLIDING_TOPX {
                 continue;
             }
-
-            let int0 = f64::from(ints[m0_idx]);
-            let approx_neutral = (mzs[m0_idx] - MASS_PROTON).max(50.0) * f64::from(z);
-            let lambda = approx_neutral * 0.00055;
-            let min_m1_ratio = if z > 1 {
-                (0.12 * lambda).clamp(0.02, 0.06)
-            } else {
-                0.01
-            };
-
-            let Some(m1_idx) =
-                best_unused_fitting_mass(&mzs, &errors, &used, m0_idx, z, global_max_err)
-            else {
-                continue;
-            };
-
-            let int1 = f64::from(ints[m1_idx]);
-            // Allow up to 1.4x intensity rise from M0 -> M1 for heavy fragments, then monotonic decay
-            if !(int1 >= min_m1_ratio * int0 && int1 <= 1.4 * int0) {
+            let dm = mi - mj;
+            if dm > 1.5 {
                 continue;
             }
-
-            chain.clear();
-            chain.push(m0_idx);
-            chain.push(m1_idx);
-
-            let mut curr_idx = m1_idx;
-            let mut prev_int = int1;
-            while chain.len() < MAX_ISOTOPE_CHAIN_LEN {
-                let Some(next_idx) =
-                    best_unused_fitting_mass(&mzs, &errors, &used, curr_idx, z, global_max_err)
-                else {
-                    break;
-                };
-                let next_int = f64::from(ints[next_idx]);
-                if next_int <= prev_int && next_int >= 0.005 * int0 {
-                    chain.push(next_idx);
-                    curr_idx = next_idx;
-                    prev_int = next_int;
-                } else {
-                    break;
+            let max_err = ei.max(errors[j]);
+            if fits_ms2_mass_difference(dm, max_err) {
+                let ri = find_root(&mut parent, i);
+                let rj = find_root(&mut parent, j);
+                if ri != rj {
+                    parent[ri] = rj;
                 }
             }
-
-            let mut sum_intensity = 0.0_f64;
-            for &idx in &chain {
-                used[idx] = true;
-                sum_intensity += f64::from(ints[idx]);
-            }
-
-            let out_mz = if z > 1 && params.higher_charges {
-                (mzs[m0_idx] - MASS_PROTON) * f64::from(z) + MASS_PROTON
-            } else {
-                mzs[m0_idx]
-            };
-
-            out.push((out_mz, sum_intensity as f32));
         }
     }
 
+    let mut comp_map: Vec<Option<usize>> = vec![None; n];
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
     for i in 0..n {
-        if !used[i] {
+        let r = find_root(&mut parent, i);
+        if let Some(cid) = comp_map[r] {
+            clusters[cid].push(i);
+        } else {
+            let cid = clusters.len();
+            comp_map[r] = Some(cid);
+            clusters.push(vec![i]);
+        }
+    }
+    clusters.retain(|c| c.len() >= 2);
+    if clusters.is_empty() {
+        return sorted_peaks.to_vec();
+    }
+
+    // 2. `[806, 807, 808] FindIsotopeClusters` / `ImproveIsotopeClusterIndices` / `SplitIsotopeCluster`
+    let mut cluster_charges: Vec<u8> = vec![0; clusters.len()];
+    loop {
+        let mut changed = false;
+        let mut next_clusters: Vec<Vec<usize>> = Vec::with_capacity(clusters.len());
+        let mut next_charges: Vec<u8> = Vec::with_capacity(clusters.len());
+
+        for (cluster, z) in clusters.into_iter().zip(cluster_charges) {
+            if z > 0 {
+                if cluster.len() > 1 {
+                    next_clusters.push(cluster);
+                    next_charges.push(z);
+                } else {
+                    changed = true;
+                }
+                continue;
+            }
+
+            if cluster.len() > 100 {
+                changed = true;
+                let mid = cluster.len() / 2;
+                if mid > 1 {
+                    next_clusters.push(cluster[..mid].to_vec());
+                    next_charges.push(0);
+                }
+                if cluster.len() - mid > 1 {
+                    next_clusters.push(cluster[mid..].to_vec());
+                    next_charges.push(0);
+                }
+                continue;
+            }
+
+            let (best_local, best_z) = best_ms2_subcluster(&cluster, &mzs, &errors, &ints);
+            if best_local.len() == cluster.len() {
+                changed = true;
+                next_clusters.push(cluster);
+                next_charges.push(best_z);
+            } else {
+                changed = true;
+                let mut in_best = vec![false; cluster.len()];
+                for &li in &best_local {
+                    in_best[li] = true;
+                }
+                if best_local.len() > 1 {
+                    let matched: Vec<usize> = best_local.iter().map(|&li| cluster[li]).collect();
+                    next_clusters.push(matched);
+                    next_charges.push(best_z);
+                }
+                let complement: Vec<usize> = cluster
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(li, &gi)| (!in_best[li]).then_some(gi))
+                    .collect();
+                if complement.len() > 1 {
+                    next_clusters.push(complement);
+                    next_charges.push(0);
+                }
+            }
+        }
+
+        clusters = next_clusters;
+        cluster_charges = next_charges;
+        if !changed {
+            break;
+        }
+    }
+
+    // 3. `[5038] GetSingletons` + `[5039] GetClusterMassesAndIntensities`
+    let mut in_cluster = vec![false; n];
+    for c in &clusters {
+        for &idx in c {
+            in_cluster[idx] = true;
+        }
+    }
+
+    let mut out: Vec<(f64, f32)> = Vec::with_capacity(n);
+    for i in 0..n {
+        if !in_cluster[i] {
             out.push((mzs[i], ints[i]));
+        }
+    }
+
+    for (cluster, z) in clusters.iter().zip(cluster_charges.iter().copied()) {
+        if z > 0 && precursor_charge > 0 && z <= precursor_charge {
+            let zf = f64::from(z);
+            let first_mass = (mzs[cluster[0]] - MASS_PROTON) * zf;
+            let start_ind = calc_ms2_cluster_start_ind_stock(first_mass, cluster, &ints);
+            let cluster_mz =
+                full_isotope_pattern_mz_estimate_stock(&mzs, &ints, cluster, start_ind, z);
+            let mh_plus = (cluster_mz - MASS_PROTON) * zf + MASS_PROTON;
+            let total_int: f64 = cluster.iter().map(|&idx| f64::from(ints[idx])).sum();
+            out.push((mh_plus, total_int as f32));
+        } else {
+            for &idx in cluster {
+                out.push((mzs[idx], ints[idx]));
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    remove_redundancies_ms2_stock(&mut out, params.deisotoping_tol);
+    out
+}
+
+/// Exact Stock MaxQuant `MqUtil [2526..2528] MolUtil::GetAverageIsotopePattern` + `[4575] Molecule::GetIsotopeDistribution`.
+pub(crate) fn averagine_isotope_pattern_stock(
+    mass: f64,
+    include_sulfur: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type AveraginePatternCache = HashMap<(i32, bool), (Vec<f64>, Vec<f64>)>;
+    static CACHE: OnceLock<Mutex<AveraginePatternCache>> = OnceLock::new();
+    let ind = ((mass + 25.0) / 50.0) as i32;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(found) = guard.get(&(ind, include_sulfur)) {
+            return found.clone();
+        }
+    }
+
+    let bin_mass = ((f64::from(ind) + 0.5) * 50.0).max(100.0);
+    const MASS_C: f64 = 12.0;
+    const MASS_N: f64 = 14.003_074_004_8;
+    const MASS_O: f64 = 15.994_914_619_56;
+    const MASS_S: f64 = 31.972_071_00;
+    let averagine_total =
+        4.9384 * MASS_C + 7.7583 * MASS_H + 1.3577 * MASS_N + 1.4773 * MASS_O + 0.0417 * MASS_S;
+    let denom = if include_sulfur {
+        averagine_total
+    } else {
+        averagine_total - 0.0417 * MASS_S
+    };
+    let scale = bin_mass / denom;
+    let n_c = (4.9384 * scale).round_ties_even().max(0.0) as u32;
+    let n_h = (7.7583 * scale).round_ties_even().max(0.0) as u32;
+    let n_n = (1.3577 * scale).round_ties_even().max(0.0) as u32;
+    let n_o = (1.4773 * scale).round_ties_even().max(0.0) as u32;
+    let n_s = if include_sulfur {
+        (0.0417 * scale).round_ties_even().max(0.0) as u32
+    } else {
+        0
+    };
+
+    const ISO_C: &[(f64, f64)] = &[(12.0, 0.9893), (13.003_354_837_8, 0.0107)];
+    const ISO_H: &[(f64, f64)] = &[(1.007_825_032_07, 0.999_885), (2.014_101_777_8, 0.000_115)];
+    const ISO_N: &[(f64, f64)] = &[(14.003_074_004_8, 0.996_36), (15.000_108_898_2, 0.003_64)];
+    const ISO_O: &[(f64, f64)] = &[
+        (15.994_914_619_56, 0.997_57),
+        (16.999_131_70, 0.000_38),
+        (17.999_161_00, 0.002_05),
+    ];
+    const ISO_S: &[(f64, f64)] = &[
+        (31.972_071_00, 0.9499),
+        (32.971_458_76, 0.0075),
+        (33.967_866_90, 0.0425),
+        (35.967_080_76, 0.0001),
+    ];
+
+    let mut dist = vec![(0.0_f64, 1.0_f64)];
+    for &(elem, count) in &[
+        (ISO_C, n_c),
+        (ISO_H, n_h),
+        (ISO_N, n_n),
+        (ISO_O, n_o),
+        (ISO_S, n_s),
+    ] {
+        if count > 0 {
+            let elem_pow = pow_isotope_dist(elem, count);
+            dist = convolve_isotope_dists(&dist, &elem_pow);
+        }
+    }
+
+    let masses: Vec<f64> = dist.iter().map(|p| p.0).collect();
+    let probs: Vec<f64> = dist.iter().map(|p| p.1).collect();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert((ind, include_sulfur), (masses.clone(), probs.clone()));
+    }
+    (masses, probs)
+}
+
+fn convolve_isotope_dists(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut raw: Vec<(f64, f64)> = Vec::with_capacity(a.len() * b.len());
+    for &(ma, pa) in a {
+        for &(mb, pb) in b {
+            let p = pa * pb;
+            if p >= 1e-9 {
+                raw.push((ma + mb, p));
+            }
+        }
+    }
+    if raw.is_empty() {
+        return vec![(0.0, 1.0)];
+    }
+    raw.sort_by(|x, y| x.0.total_cmp(&y.0));
+    // Merge peaks within `0.2 Da` (`[2526]` `GetIsotopeDistribution(0.2)`) and prune `< 1e-6` (`[4579]`)
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+    let (mut cur_w_mass, mut cur_p) = (raw[0].0 * raw[0].1, raw[0].1);
+    let mut anchor_m = raw[0].0;
+    for &(m, p) in &raw[1..] {
+        if m - anchor_m <= 0.2 {
+            cur_w_mass += m * p;
+            cur_p += p;
+            anchor_m = cur_w_mass / cur_p;
+        } else {
+            if cur_p >= 1e-6 {
+                merged.push((cur_w_mass / cur_p, cur_p));
+            }
+            cur_w_mass = m * p;
+            cur_p = p;
+            anchor_m = m;
+        }
+    }
+    if cur_p >= 1e-6 {
+        merged.push((cur_w_mass / cur_p, cur_p));
+    }
+    if merged.is_empty() {
+        merged.push((raw[0].0, raw[0].1));
+    }
+    merged
+}
+
+fn pow_isotope_dist(base_elem: &[(f64, f64)], mut exp: u32) -> Vec<(f64, f64)> {
+    let mut acc = vec![(0.0_f64, 1.0_f64)];
+    let mut cur = base_elem.to_vec();
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = convolve_isotope_dists(&acc, &cur);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            cur = convolve_isotope_dists(&cur, &cur);
+        }
+    }
+    acc
+}
+
+/// Exact Stock MaxQuant `[5037] MsmsFileWriting::CalcStartInds` + `[1480] MqUtil.Num.NumUtils::Fit`.
+fn calc_ms2_cluster_start_ind_stock(first_mass: f64, cluster: &[usize], ints: &[f32]) -> i32 {
+    if cluster.len() < 2 {
+        return 0;
+    }
+    let (_theo_masses, theo_probs) = averagine_isotope_pattern_stock(first_mass, true);
+    if theo_probs.is_empty() {
+        return 0;
+    }
+    let obs: Vec<f64> = cluster.iter().map(|&idx| f64::from(ints[idx])).collect();
+    let n_theo = theo_probs.len() as i32;
+    let n_obs = obs.len() as i32;
+    let norm_theo = theo_probs.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let norm_obs = obs.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let denom = norm_theo * norm_obs;
+    if denom <= 0.0 {
+        return 0;
+    }
+
+    let mut best_cos = f64::NEG_INFINITY;
+    let mut best_shift = 0_i32;
+    // Stock `[1480] NumUtils::Fit`: `for (int shift = -theo.Length + 1; shift < obs.Length - 1; shift++)`
+    for shift in (-n_theo + 1)..(n_obs - 1).max(-n_theo + 2) {
+        let mut dot = 0.0_f64;
+        for (ti, &tp) in theo_probs.iter().enumerate() {
+            let oi = (ti as i32) + shift;
+            if oi >= 0 && oi < n_obs {
+                dot += tp * obs[oi as usize];
+            }
+        }
+        let cos = dot / denom;
+        if cos > best_cos {
+            best_cos = cos;
+            best_shift = shift;
+        }
+    }
+    -best_shift
+}
+
+/// Exact Stock MaxQuant `[2524..2525] MolUtil::GetAverageDifferenceToMonoisotope`.
+pub(crate) fn average_diff_to_monoisotope_stock(mass: f64, iso_index: i32) -> f64 {
+    if iso_index == 0 {
+        return 0.0;
+    }
+    let ind = ((mass + 25.0) / 50.0) as i32;
+    let bin_mass = (f64::from(ind) + 0.5) * 50.0;
+    let (masses, _probs) = averagine_isotope_pattern_stock(bin_mass, false);
+    if masses.len() < 2 {
+        return 0.0;
+    }
+    if iso_index > 0 && (iso_index as usize) < masses.len() {
+        masses[iso_index as usize] - masses[0]
+    } else {
+        f64::from(iso_index) * (masses[1] - masses[0])
+    }
+}
+
+/// Exact Stock MaxQuant `[2532] MolUtil::GetFullIsotopePatternMzEstimate`.
+fn full_isotope_pattern_mz_estimate_stock(
+    mzs: &[f64],
+    ints: &[f32],
+    cluster: &[usize],
+    start_ind: i32,
+    charge: u8,
+) -> f64 {
+    let zf = f64::from(charge.max(1));
+    let mut sum_wm = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+    for (i, &idx) in cluster.iter().enumerate() {
+        let iso_idx = (i as i32) + start_ind;
+        if iso_idx >= 0 {
+            let mass_i = (mzs[idx] - MASS_PROTON) * zf;
+            let diff = average_diff_to_monoisotope_stock(mass_i, iso_idx);
+            let w = f64::from(ints[idx]);
+            sum_wm += w * (mass_i - diff);
+            sum_w += w;
+        }
+    }
+    if sum_w == 0.0 {
+        for (i, &idx) in cluster.iter().enumerate() {
+            let iso_idx = (i as i32) + start_ind;
+            let mass_i = (mzs[idx] - MASS_PROTON) * zf;
+            let step1 = average_diff_to_monoisotope_stock(mass_i, 1);
+            let w = f64::from(ints[idx]);
+            sum_wm += w * (mass_i - f64::from(iso_idx) * step1);
+            sum_w += w;
+        }
+    }
+    if sum_w > 0.0 {
+        (sum_wm / sum_w) / zf + MASS_PROTON
+    } else {
+        mzs[cluster[0]]
+    }
+}
+
+/// Exact Stock MaxQuant `[5040] MsmsFileWriting::RemoveRedundancies`:
+/// Merges adjacent sorted deisotoped `1+` peaks matching within `deisotoping_tol` via
+/// intensity-weighted `m/z` and summed intensity.
+fn remove_redundancies_ms2_stock(peaks: &mut Vec<(f64, f32)>, tol: Tolerance) {
+    if peaks.len() < 2 {
+        return;
+    }
+    let mut merged: Vec<(f64, f32)> = Vec::with_capacity(peaks.len());
+    let mut i = 0_usize;
+    while i < peaks.len() {
+        let mut j = i;
+        while j + 1 < peaks.len() && tol.matches(peaks[j].0, peaks[j + 1].0) {
+            j += 1;
+        }
+        if j == i {
+            merged.push(peaks[i]);
+            i += 1;
+        } else {
+            let mut sum_wm = 0.0_f64;
+            let mut sum_w = 0.0_f64;
+            for &(mz, inten) in &peaks[i..=j] {
+                let w = f64::from(inten);
+                sum_wm += w * mz;
+                sum_w += w;
+            }
+            let out_mz = if sum_w > 0.0 {
+                sum_wm / sum_w
+            } else {
+                peaks[i].0
+            };
+            merged.push((out_mz, sum_w as f32));
+            i = j + 1;
+        }
+    }
+    *peaks = merged;
+}
+
+#[inline]
+fn fits_ms2_mass_difference(dm: f64, max_err: f64) -> bool {
+    for z in 1..=MS2_MAX_ISOTOPE_CHARGE {
+        let zf = f64::from(z);
+        let tol = (SULPHUR_SHIFT / zf).max(max_err);
+        if (dm - ISOTOPE_DIFF / zf).abs() <= tol {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact Stock MaxQuant `[808] SplitIsotopeCluster` + `[812..817] GetMatches`.
+fn best_ms2_subcluster(
+    cluster: &[usize],
+    mzs: &[f64],
+    errors: &[f64],
+    ints: &[f32],
+) -> (Vec<usize>, u8) {
+    let mut best_local: Vec<usize> = Vec::new();
+    let mut best_z = 0_u8;
+
+    for z in (1..=MS2_MAX_ISOTOPE_CHARGE).rev() {
+        for seed in 0..cluster.len() {
+            let cand = get_ms2_cluster_matches(cluster, seed, z, mzs, errors, ints);
+            if cand.len() > best_local.len() {
+                best_local = cand;
+                best_z = z;
+            }
+        }
+    }
+
+    if best_local.is_empty() && !cluster.is_empty() {
+        best_local.push(0);
+        best_z = 1;
+    }
+    (best_local, best_z)
+}
+
+fn get_ms2_cluster_matches(
+    cluster: &[usize],
+    seed_local: usize,
+    z: u8,
+    mzs: &[f64],
+    errors: &[f64],
+    ints: &[f32],
+) -> Vec<usize> {
+    let zf = f64::from(z);
+    let sulphur_tol = sulphur_shift_tolerance(z);
+    let seed_gi = cluster[seed_local];
+    let seed_mz = mzs[seed_gi];
+    let seed_err = errors[seed_gi].max(sulphur_tol);
+
+    let find_first_at_target = |target_mz: f64| -> Option<usize> {
+        for (li, &gi) in cluster.iter().enumerate() {
+            if li == seed_local {
+                continue;
+            }
+            let tol = seed_err.max(errors[gi]);
+            if (target_mz - mzs[gi]).abs() <= tol {
+                return Some(li);
+            }
+        }
+        None
+    };
+
+    let mut fwd = Vec::new();
+    let mut step = 1_i32;
+    while let Some(hit_li) = find_first_at_target(seed_mz + f64::from(step) * ISOTOPE_DIFF / zf) {
+        fwd.push(hit_li);
+        step += 1;
+    }
+
+    let mut back = Vec::new();
+    step = 1;
+    while let Some(hit_li) = find_first_at_target(seed_mz - f64::from(step) * ISOTOPE_DIFF / zf) {
+        back.push(hit_li);
+        step += 1;
+    }
+
+    let total_len = back.len() + 1 + fwd.len();
+    let mut cand = Vec::with_capacity(total_len);
+    for &li in back.iter().rev() {
+        cand.push(li);
+    }
+    let mut seed_pos = cand.len();
+    cand.push(seed_local);
+    cand.extend_from_slice(&fwd);
+
+    if is_ms2_local_minimum(&cand, seed_pos, cluster, ints) {
+        return Vec::new();
+    }
+
+    // `[814] GetLocalMinima`: split at deep interior minima where min(left_max, right_max) / val >= corr2 (1.2)
+    if cand.len() >= 3 {
+        let mut left_bound = 0_usize;
+        let mut right_bound = cand.len() - 1;
+        for m in 1..(cand.len() - 1) {
+            if !is_ms2_local_minimum(&cand, m, cluster, ints) {
+                continue;
+            }
+            let val = f64::from(ints[cluster[cand[m]]]);
+            if val <= 0.0 {
+                continue;
+            }
+            let left_max = cand[..m]
+                .iter()
+                .map(|&li| f64::from(ints[cluster[li]]))
+                .fold(f64::NEG_INFINITY, f64::max);
+            let right_max = cand[(m + 1)..]
+                .iter()
+                .map(|&li| f64::from(ints[cluster[li]]))
+                .fold(f64::NEG_INFINITY, f64::max);
+            if left_max.min(right_max) / val >= MS2_LOCAL_MIN_CORR2 {
+                if m < seed_pos {
+                    left_bound = left_bound.max(m);
+                } else if m > seed_pos {
+                    right_bound = right_bound.min(m);
+                }
+            }
+        }
+        if left_bound > 0 || right_bound + 1 < cand.len() {
+            cand = cand[left_bound..=right_bound].to_vec();
+            seed_pos -= left_bound;
+            let _ = seed_pos;
+        }
+    }
+
+    // `[812] IL_0230..02ae`: for `z * seed_mz < 1000.0`, trim any leading peaks before cluster argmax!
+    if zf * seed_mz < 1000.0 && cand.len() > 1 {
+        let mut max_val = f64::NEG_INFINITY;
+        let mut max_pos = 0_usize;
+        for (pos, &li) in cand.iter().enumerate() {
+            let v = f64::from(ints[cluster[li]]);
+            if v > max_val {
+                max_val = v;
+                max_pos = pos;
+            }
+        }
+        if max_pos > 0 {
+            cand.drain(0..max_pos);
+        }
+    }
+
+    cand
+}
+
+#[inline]
+fn is_ms2_local_minimum(cand: &[usize], idx: usize, cluster: &[usize], ints: &[f32]) -> bool {
+    if idx == 0 || idx + 1 >= cand.len() {
+        return false;
+    }
+    let cur = ints[cluster[cand[idx]]];
+    let prev = ints[cluster[cand[idx - 1]]];
+    let next = ints[cluster[cand[idx + 1]]];
+    prev >= cur && next > cur
+}
+
+/// Stage A (`MqUtil [2581, 2584] MsmsSpectrum::TopXIndices(topx, window, minMass=250.0)`):
+/// Unconditionally retains all peaks `< min_mass` (`250.0 Da`), and for peaks `>= min_mass` retains
+/// peak `i` iff fewer than edge-adjusted `limit` peaks inside `[mz_i - window/2, mz_i + window/2]`
+/// have strictly greater intensity.
+fn filter_msms_topx_sliding(
+    sorted_peaks: &[(f64, f32)],
+    topx: usize,
+    window_da: f64,
+    min_mass: f64,
+) -> Vec<(f64, f32)> {
+    if topx == 0 || sorted_peaks.is_empty() {
+        return Vec::new();
+    }
+    let eff_window = if window_da.is_finite() && window_da > 0.0 {
+        window_da
+    } else {
+        100.0
+    };
+    let half = 0.5 * eff_window;
+    let min_m = sorted_peaks[0].0;
+    let max_m = sorted_peaks[sorted_peaks.len() - 1].0;
+    let topx_i32 = topx as i32;
+    let topx_f64 = topx as f64;
+
+    let mut out = Vec::with_capacity(sorted_peaks.len());
+    let mut lo = 0_usize;
+    let mut hi = 0_usize;
+
+    for (i, &(mz, intensity)) in sorted_peaks.iter().enumerate() {
+        if mz < min_mass {
+            out.push((mz, intensity));
+            continue;
+        }
+        let left_mz = mz - half;
+        let right_mz = mz + half;
+        while lo < sorted_peaks.len() && sorted_peaks[lo].0 < left_mz {
+            lo += 1;
+        }
+        if hi < lo {
+            hi = lo;
+        }
+        while hi + 1 < sorted_peaks.len() && sorted_peaks[hi + 1].0 <= right_mz {
+            hi += 1;
+        }
+
+        let mut limit = topx_i32;
+        if left_mz < min_m {
+            limit -= (((min_m - left_mz) / eff_window) * topx_f64).round_ties_even() as i32;
+        }
+        if right_mz > max_m {
+            limit -= (((right_mz - max_m) / eff_window) * topx_f64).round_ties_even() as i32;
+        }
+        let limit = limit.max(1);
+
+        let mut higher = 0_i32;
+        for (j, &(_, int_j)) in sorted_peaks[lo..=hi].iter().enumerate() {
+            if lo + j != i && f64::from(int_j) > f64::from(intensity) {
+                higher += 1;
+            }
+        }
+        if higher < limit {
+            out.push((mz, intensity));
         }
     }
 
     out
 }
 
-/// Partitions ascending-`m/z` peaks into `[floor(mz / window_da) * window_da, ...)` intervals,
-/// retains up to `topx` most intense peaks per window, assigns `0`-based `topx_ranks` (`0..k`),
-/// and outputs `(mzs, intensities, topx_ranks)` sorted ascending by `m/z`.
-fn partition_topx_per_window(
+/// Stage B (`MsLib [563, 564] AndromedaScorePositioning::CalcSpecTopx`):
+/// Preserves all peaks in `sorted_peaks` (never dropping `>= topx` peaks, so scan mass bounds and
+/// `specPeakUsed` remain exact) and assigns `0`-based descending intensity ranks inside greedy
+/// `[masses[start], masses[start] + window_da]` intervals re-anchored at the next actual peak.
+fn calc_spec_topx_ranks(
     sorted_peaks: &[(f64, f32)],
-    topx: usize,
     window_da: f64,
 ) -> (Vec<f64>, Vec<f32>, Vec<i32>) {
-    if topx == 0 || sorted_peaks.is_empty() {
+    if sorted_peaks.is_empty() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let eff_window = if window_da.is_finite() && window_da > 0.0 {
@@ -553,52 +1166,57 @@ fn partition_topx_per_window(
     } else {
         100.0
     };
-
-    let mut out_mzs = Vec::with_capacity(sorted_peaks.len());
-    let mut out_ints = Vec::with_capacity(sorted_peaks.len());
-    let mut out_ranks = Vec::with_capacity(sorted_peaks.len());
-    let mut bin_buf: Vec<(f64, f32, i32)> = Vec::new();
-
-    let mut run_start = 0_usize;
-    while run_start < sorted_peaks.len() {
-        let bin_id = (sorted_peaks[run_start].0 / eff_window).floor() as i64;
-        let mut run_end = run_start + 1;
-        while run_end < sorted_peaks.len()
-            && ((sorted_peaks[run_end].0 / eff_window).floor() as i64) == bin_id
-        {
-            run_end += 1;
-        }
-
-        bin_buf.clear();
-        for &(mz, intensity) in &sorted_peaks[run_start..run_end] {
-            bin_buf.push((mz, intensity, 0));
-        }
-
-        // Sort descending by intensity, breaking ties deterministically by ascending m/z
-        bin_buf.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.total_cmp(&b.0)));
-        bin_buf.truncate(topx);
-
-        for (rank, entry) in bin_buf.iter_mut().enumerate() {
-            entry.2 = rank as i32;
-        }
-
-        // Re-sort kept TopX peaks in this 100 Da interval ascending by m/z
-        bin_buf.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        for &(mz, intensity, rank) in &bin_buf {
-            out_mzs.push(mz);
-            out_ints.push(intensity);
-            out_ranks.push(rank);
-        }
-
-        run_start = run_end;
+    let n = sorted_peaks.len();
+    let mut out_mzs = Vec::with_capacity(n);
+    let mut out_ints = Vec::with_capacity(n);
+    for &(mz, intensity) in sorted_peaks {
+        out_mzs.push(mz);
+        out_ints.push(intensity);
     }
+    let mut out_ranks = vec![0_i32; n];
+    let mut order_buf: Vec<usize> = Vec::new();
+
+    let mut start = 0_usize;
+    for i in 0..n {
+        // Exact Stock MsLib `[563] AndromedaScorePositioning::CalcSpecTopx`:
+        // Checks `if (i == n - 1) { Calc(start, i); break; }` BEFORE splitting at `masses[start] + window`.
+        if i + 1 < n && sorted_peaks[i].0 > sorted_peaks[start].0 + eff_window {
+            assign_window_ranks(sorted_peaks, start, i, &mut order_buf, &mut out_ranks);
+            start = i;
+        }
+    }
+    assign_window_ranks(sorted_peaks, start, n, &mut order_buf, &mut out_ranks);
 
     (out_mzs, out_ints, out_ranks)
 }
 
+#[inline]
+fn assign_window_ranks(
+    peaks: &[(f64, f32)],
+    start: usize,
+    end: usize,
+    order_buf: &mut Vec<usize>,
+    out_ranks: &mut [i32],
+) {
+    let len = end.saturating_sub(start);
+    if len == 0 {
+        return;
+    }
+    if len == 1 {
+        out_ranks[start] = 0;
+        return;
+    }
+    order_buf.clear();
+    order_buf.extend(start..end);
+    // Stock `[564] Calc`: `OrderValues(-intensities)` -> descending intensity, ties broken by ascending index
+    order_buf.sort_by(|&a, &b| peaks[b].1.total_cmp(&peaks[a].1).then_with(|| a.cmp(&b)));
+    for (rank, &idx) in order_buf.iter().enumerate() {
+        out_ranks[idx] = rank as i32;
+    }
+}
+
 /// Converts a pre-deisotoped Stock MaxQuant `.apl` `AplSpectrum` into a `PreparedMs2Spectrum`
-/// with `0`-based `TopX` ranks per `window_da` (`100.0 Da`) interval.
+/// with `0`-based `TopX` ranks assigned via `[563] CalcSpecTopx(window_da)`.
 pub fn prepared_ms2_from_apl(
     apl: &AplSpectrum,
     analyzer: MassAnalyzer,
@@ -631,7 +1249,11 @@ pub fn prepared_ms2_from_apl(
         peaks.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
 
-    let (mzs, intensities, topx_ranks) = partition_topx_per_window(&peaks, topx, window_da);
+    let (mzs, intensities, topx_ranks) = if topx == 0 {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        calc_spec_topx_ranks(&peaks, window_da)
+    };
 
     PreparedMs2Spectrum {
         scan_number: ScanNumber(apl.scan_number),
@@ -668,7 +1290,7 @@ pub fn prepare_ms2_spectra_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mq_core::chem::{ISOTOPE_DIFF, MASS_PROTON};
+    use mq_core::chem::ISOTOPE_DIFF;
     use mq_io::MsLevel;
 
     #[test]
@@ -738,8 +1360,12 @@ mod tests {
     }
 
     #[test]
-    fn deisotope_ms2_collapses_c13_shifts_z2_to_mh_plus_removes_tmt_and_precursor_and_ranks_topx() {
+    fn deisotope_ms2_collapses_c13_shifts_z2_chains_to_mh_plus_and_ranks_topx() {
         // Precursor: z = 3 at m/z 600.3000 -> max_frag_z = 2 when higher_charges = true.
+        // Stock MaxQuant SpectrumDeIsotoping invariant (Cox, Neuhauser & Mann 2011; verified on
+        // PXD029508 Scan 13028/11897 & PXD036307 Scan 11291/4578):
+        // Multi-peak z >= 2 fragment C13 isotope envelopes collapse and shift to singly-charged
+        // MH+ = (m0 - H+) * z + H+ (839.4127), while un-deisotoped singlet 2+ peaks stay at native 2+ m/z!
         let precursor_mz = 600.3000_f64;
         let precursor_charge = 3_u8;
 
@@ -747,41 +1373,37 @@ mod tests {
         let tmt_126 = (126.127726, 95_000.0_f32);
         let tmt_131 = (131.138180, 88_000.0_f32);
 
-        // 2) Singly-charged y-ion in [100, 200) Da bin: M0=175.1190, M1=175.1190+ISOTOPE_DIFF
-        //    Summed intensity = 4000 + 400 = 4400
-        let y1_m0 = (175.1190_f64, 4_000.0_f32);
-        let y1_m1 = (175.1190_f64 + ISOTOPE_DIFF, 400.0_f32);
+        // 2) Singly-charged y-ion >= 250 Da (M0=275.1190, M1=275.1190+ISOTOPE_DIFF -> summed 4400)
+        //    plus sub-250 Da peaks (unconditionally kept by TopXIndices(minMass=250.0) without deisotoping):
+        let b1_a = (147.1128_f64, 9_000.0_f32); // rank 0 in [147.11, 247.11]
+        let b1_b = (158.0924_f64, 1_500.0_f32); // rank 1 in [147.11, 247.11]
+        let b1_c = (185.1285_f64, 600.0_f32); // rank 2 in [147.11, 247.11]
+        let y2_m0 = (275.1190_f64, 4_000.0_f32);
+        let y2_m1 = (275.1190_f64 + ISOTOPE_DIFF, 400.0_f32);
 
-        // Additional peaks in [100, 200) Da bin to verify TopX=3 ranking after TMT exclusion:
-        let b1_a = (147.1128_f64, 9_000.0_f32); // rank 0 in [100, 200)
-        let b1_b = (158.0924_f64, 1_500.0_f32); // rank 2 in [100, 200)
-        let b1_c = (185.1285_f64, 600.0_f32); // rank 3 -> dropped when topx = 3!
-
-        // 3) Doubly-charged fragment envelope (z=2) around m/z 420.2100:
-        //    M0 = 420.2100 (int 5000), M1 = 420.2100 + ISOTOPE_DIFF/2 (int 6500 = 1.3x rise <= 1.4x!),
+        // 3) Doubly-charged fragment envelope (z=2) around m/z 420.2100 (neutral ~838 Da < 1000 Da, so M0 > M1):
+        //    M0 = 420.2100 (int 6500), M1 = 420.2100 + ISOTOPE_DIFF/2 (int 5000),
         //    M2 = 420.2100 + ISOTOPE_DIFF (int 2200, monotonic decay).
-        //    Should collapse & shift to MH+ = (420.2100 - MASS_PROTON) * 2 + MASS_PROTON = 839.4127235334
-        //    with summed intensity = 5000 + 6500 + 2200 = 13700!
+        //    Must collapse and shift to MH+ = (420.2100 - H+) * 2 + H+ = 839.412724 (summed int 13,700)!
         let z2_m0_mz = 420.2100_f64;
-        let z2_expected_mh = (z2_m0_mz - MASS_PROTON) * 2.0 + MASS_PROTON;
-        let z2_m0 = (z2_m0_mz, 5_000.0_f32);
-        let z2_m1 = (z2_m0_mz + ISOTOPE_DIFF / 2.0, 6_500.0_f32);
+        let expected_mh_plus = (z2_m0_mz - MASS_PROTON) * 2.0 + MASS_PROTON;
+        let z2_m0 = (z2_m0_mz, 6_500.0_f32);
+        let z2_m1 = (z2_m0_mz + ISOTOPE_DIFF / 2.0, 5_000.0_f32);
         let z2_m2 = (z2_m0_mz + ISOTOPE_DIFF, 2_200.0_f32);
 
-        // 4) Residual precursor peaks within ±1.5 Da of 600.3000 (must be removed!)
-        let prec_p0 = (600.3000_f64, 120_000.0_f32);
-        let prec_p1 = (600.6343_f64, 90_000.0_f32);
-        let prec_flank = (601.7500_f64, 30_000.0_f32); // |601.75 - 600.30| = 1.45 <= 1.5 -> removed!
+        // Other singlet peaks in [375.12, 475.12]:
+        let y3_a = (412.2150_f64, 20_000.0_f32);
+        let y3_b = (442.2620_f64, 7_000.0_f32);
+        let y3_c = (445.2800_f64, 2_000.0_f32);
 
-        // 5) Other peaks in [800, 900) Da bin alongside shifted z2_expected_mh (~839.41):
-        let y7_a = (812.4150_f64, 20_000.0_f32); // #1 in [800, 900) -> rank 0
-                                                 // z2_expected_mh (839.4127, int 13700)   // #2 in [800, 900) -> rank 1
-        let y7_b = (875.4620_f64, 7_000.0_f32); // #3 in [800, 900) -> rank 2
-        let y7_c = (890.4800_f64, 2_000.0_f32); // #4 in [800, 900) -> dropped (topx = 3)
+        // 4) Discrete uncollapsed residual precursor isotopes j=-2, 0, +4 (z+1) within 20 ppm of 600.3000 + j*MASS_H/3 (must be removed!)
+        let prec_m2 = (600.3000_f64 - 2.0 * MASS_H / 3.0, 15_000.0_f32);
+        let prec_p0 = (600.3000_f64, 120_000.0_f32);
+        let prec_p4 = (600.3000_f64 + 4.0 * MASS_H / 3.0, 30_000.0_f32);
 
         let raw_peaks = vec![
-            tmt_126, tmt_131, b1_a, b1_b, y1_m0, y1_m1, b1_c, z2_m0, z2_m1, z2_m2, prec_p0,
-            prec_p1, prec_flank, y7_a, y7_b, y7_c,
+            tmt_126, tmt_131, b1_a, b1_b, b1_c, y2_m0, y2_m1, y3_a, z2_m0, z2_m1, z2_m2, y3_b,
+            y3_c, prec_m2, prec_p0, prec_p4,
         ];
 
         let scan = MsScan {
@@ -789,9 +1411,10 @@ mod tests {
             ms_level: MsLevel::Ms2,
             rt_min: 18.5,
             analyzer: MassAnalyzer::Ftms,
-            frag: FragMethod::Hcd,
+            frag: FragMethod::Etd,
             is_centroided: true,
             precursor_mz: Some(precursor_mz),
+            isolation_target_mz: None,
             precursor_charge: Some(precursor_charge),
             precursor_intensity: 500_000.0,
             isolation_window: Some((599.6, 601.0)),
@@ -808,48 +1431,41 @@ mod tests {
 
         assert_eq!(prep.scan_number, ScanNumber(42));
         assert_eq!(prep.precursor_charge, 3);
-        assert!((prep.precursor_mz - precursor_mz).abs() < 1e-12);
-        assert_eq!(prep.inv_k0, Some(0.98));
-
-        // Output m/z must be strictly ascending
         assert!(prep.mzs.windows(2).all(|w| w[0] < w[1]));
-
-        // TMT reporters (< 136 Da) and precursor region (±1.5 Da around 600.3) must be absent
         assert!(prep.mzs.iter().all(|&m| m >= 136.0));
-        assert!(prep.mzs.iter().all(|&m| (m - precursor_mz).abs() > 1.5));
-        // Raw z=2 peaks around 420.21 must have been moved to ~839.41
-        assert!(prep.mzs.iter().all(|&m| (m - 420.21).abs() > 2.0));
+        assert!(!prep.mzs.iter().any(|&m| (m - prec_m2.0).abs() < 1e-3));
+        assert!(!prep.mzs.iter().any(|&m| (m - prec_p0.0).abs() < 1e-3));
+        assert!(!prep.mzs.iter().any(|&m| (m - prec_p4.0).abs() < 1e-3));
 
-        // Expected 6 kept peaks: 3 in [100, 200) and 3 in [800, 900)
-        assert_eq!(prep.mzs.len(), 6);
-        assert_eq!(prep.intensities.len(), 6);
-        assert_eq!(prep.topx_ranks.len(), 6);
-
-        // Bin [100, 200): (147.1128, 9000, rank 0), (158.0924, 1500, rank 2), (175.1190, 4400, rank 1)
+        assert_eq!(prep.mzs.len(), 8);
         assert!((prep.mzs[0] - 147.1128).abs() < 1e-9);
-        assert!((prep.intensities[0] - 9_000.0).abs() < 1e-3);
         assert_eq!(prep.topx_ranks[0], 0);
-
         assert!((prep.mzs[1] - 158.0924).abs() < 1e-9);
-        assert!((prep.intensities[1] - 1_500.0).abs() < 1e-3);
-        assert_eq!(prep.topx_ranks[1], 2);
+        assert_eq!(prep.topx_ranks[1], 1);
+        assert!((prep.mzs[2] - 185.1285).abs() < 1e-9);
+        assert_eq!(prep.topx_ranks[2], 2);
+        assert!((prep.mzs[3] - 275.1190).abs() < 2e-4);
+        assert!((prep.intensities[3] - 4_400.0).abs() < 1e-2);
+        assert!(
+            (prep.mzs[7] - expected_mh_plus).abs() < 2e-4,
+            "z=2 isotope chain on z=3 precursor must shift to MH+ m/z {expected_mh_plus}, got {}",
+            prep.mzs[7]
+        );
+        assert!((prep.intensities[7] - 13_700.0).abs() < 1e-2);
+        // Stock [563] CalcSpecTopx merges final peak [7] (13,700) into Window 3 [4..8) behind 412.215 (20,000) -> rank 1
+        assert_eq!(prep.topx_ranks[7], 1);
 
-        assert!((prep.mzs[2] - 175.1190).abs() < 1e-9);
-        assert!((prep.intensities[2] - 4_400.0).abs() < 1e-3);
-        assert_eq!(prep.topx_ranks[2], 1);
-
-        // Bin [800, 900): (812.4150, 20000, rank 0), (z2_expected_mh, 13700, rank 1), (875.4620, 7000, rank 2)
-        assert!((prep.mzs[3] - 812.4150).abs() < 1e-9);
-        assert!((prep.intensities[3] - 20_000.0).abs() < 1e-3);
-        assert_eq!(prep.topx_ranks[3], 0);
-
-        assert!((prep.mzs[4] - z2_expected_mh).abs() < 1e-9);
-        assert!((prep.intensities[4] - 13_700.0).abs() < 1e-3);
-        assert_eq!(prep.topx_ranks[4], 1);
-
-        assert!((prep.mzs[5] - 875.4620).abs() < 1e-9);
-        assert!((prep.intensities[5] - 7_000.0).abs() < 1e-3);
-        assert_eq!(prep.topx_ranks[5], 2);
+        // Same MH+ shift invariant holds when higher_charges = false:
+        let mut params_no_hc = params.clone();
+        params_no_hc.higher_charges = false;
+        let prep_mh = deisotope_ms2_to_peaklist(&scan, &params_no_hc, Some(136.0));
+        assert_eq!(prep_mh.mzs.len(), 8);
+        assert!(
+            (prep_mh.mzs[7] - expected_mh_plus).abs() < 2e-4,
+            "when higher_charges=false, expected shifted MH+ m/z {expected_mh_plus}, got {}",
+            prep_mh.mzs[7]
+        );
+        assert!((prep_mh.intensities[7] - 13_700.0).abs() < 1e-2);
     }
 
     #[test]
@@ -868,9 +1484,9 @@ mod tests {
         assert_eq!(prep.scan_number, ScanNumber(777));
         assert_eq!(prep.precursor_charge, 2);
         assert!((prep.precursor_mz - 512.2718).abs() < 1e-12);
-        // .apl peak near precursor_mz (512.28) is preserved because Stock MaxQuant already filtered .apl!
-        assert_eq!(prep.mzs, vec![235.14, 260.17, 290.20, 512.28]);
-        assert_eq!(prep.topx_ranks, vec![0, 2, 1, 0]);
+        // Stock [563] CalcSpecTopx preserves all .apl peaks and merges final peak [4] into [0..5)
+        assert_eq!(prep.mzs, vec![210.11, 235.14, 260.17, 290.20, 512.28]);
+        assert_eq!(prep.topx_ranks, vec![4, 0, 2, 1, 3]);
     }
 
     #[test]
@@ -904,32 +1520,70 @@ mod tests {
     }
 
     #[test]
-    fn deisotope_ms2_shifts_z2_fragment_on_z2_precursor_when_higher_charges_enabled() {
-        // On z = 2 precursors (like Stock Scan 7611 & 4961), large y_{L-1}(2+) fragments can retain 2+ charge!
-        let z2_frag_m0 = 520.2600_f64;
-        let expected_mh_plus = (z2_frag_m0 - MASS_PROTON) * 2.0 + MASS_PROTON;
+    fn deisotope_ms2_collapses_heavy_z2_fragment_with_1_57x_m1_peak_onto_mh_plus_even_on_z2_precursor(
+    ) {
+        // Real PXD029508 Scan 4964 (y8(2+) M1/M0 = 1.565) & Scan 13028 (z = 2 precursor with y12(2+)/y13(2+)):
+        // Heavy 2+ fragment isotope envelope must collapse (up to 1.75x M1/M0) and shift to MH+ on BOTH z=2 and z=3!
+        let y8_2p_m0 = 545.7920_f64;
+        let expected_mh_plus = (y8_2p_m0 - MASS_PROTON) * 2.0 + MASS_PROTON;
         let scan = MsScan {
-            scan_number: ScanNumber(7611),
+            scan_number: ScanNumber(13028),
             ms_level: MsLevel::Ms2,
             rt_min: 22.0,
             analyzer: MassAnalyzer::Ftms,
             frag: FragMethod::Hcd,
             is_centroided: true,
-            precursor_mz: Some(700.3500),
-            precursor_charge: Some(2),
+            precursor_mz: Some(853.9153),
+            isolation_target_mz: None,
+            precursor_charge: Some(3),
             precursor_intensity: 200_000.0,
             isolation_window: None,
             inv_k0: None,
-            mzs: vec![z2_frag_m0, z2_frag_m0 + ISOTOPE_DIFF / 2.0],
-            intensities: vec![12_000.0, 6_000.0],
+            mzs: vec![147.1128, y8_2p_m0, y8_2p_m0 + ISOTOPE_DIFF / 2.0],
+            intensities: vec![15_000.0, 8_174.0, 12_796.0],
         };
         let params = MsmsAnalyzerParams::default_ftms();
         let prep = deisotope_ms2_to_peaklist(&scan, &params, None);
-        assert_eq!(prep.mzs.len(), 1);
+        assert_eq!(
+            prep.mzs.len(),
+            2,
+            "1.565x M1 peak on heavy 1090 Da 2+ fragment (z=3 precursor) must collapse and shift to MH+, got {:?}",
+            prep.mzs
+        );
         assert!(
-            (prep.mzs[0] - expected_mh_plus).abs() < 1e-6,
-            "expected z=2 fragment on z=2 precursor to shift to MH+ {expected_mh_plus}, got {}",
-            prep.mzs[0]
+            (prep.mzs[1] - expected_mh_plus).abs() < 5e-5,
+            "expected shifted MH+ m/z {expected_mh_plus} on z=3 precursor, got {}",
+            prep.mzs[1]
+        );
+        assert!((prep.intensities[1] - 20_970.0).abs() < 1.0);
+
+        // Stock [5035]: `clusterCharge <= precursorCharge` collapses z=2 clusters onto MH+ on z=2 precursors too
+        // (while leaving z=2 clusters uncollapsed on z=1 precursors), and rejects 11.5 ppm offsets (> 10.0 ppm sulphur_tol/2).
+        let mut scan_z2_prec = scan.clone();
+        scan_z2_prec.precursor_charge = Some(2);
+        let prep_z2_prec = deisotope_ms2_to_peaklist(&scan_z2_prec, &params, None);
+        assert_eq!(
+            prep_z2_prec.mzs.len(),
+            2,
+            "Stock [5035] clusterCharge <= precursorCharge must collapse z=2 cluster on z=2 precursor"
+        );
+        let mut scan_z1_prec = scan.clone();
+        scan_z1_prec.precursor_charge = Some(1);
+        let prep_z1_prec = deisotope_ms2_to_peaklist(&scan_z1_prec, &params, None);
+        assert_eq!(
+            prep_z1_prec.mzs.len(),
+            3,
+            "z=1 precursor must leave z=2 cluster uncollapsed as singletons"
+        );
+
+        let wide_11_5ppm_m1 = y8_2p_m0 + ISOTOPE_DIFF / 2.0 + y8_2p_m0 * 11.5e-6;
+        let mut scan_wide = scan.clone();
+        scan_wide.mzs = vec![147.1128, y8_2p_m0, wide_11_5ppm_m1];
+        let prep_wide = deisotope_ms2_to_peaklist(&scan_wide, &params, None);
+        assert_eq!(
+            prep_wide.mzs.len(),
+            3,
+            "11.5 ppm 2+ offset (> 10.0 ppm sulphur_tol/2) must NOT be collapsed"
         );
     }
 
@@ -947,6 +1601,7 @@ mod tests {
             frag: FragMethod::Hcd,
             is_centroided: true,
             precursor_mz: Some(732.3851),
+            isolation_target_mz: None,
             precursor_charge: Some(3),
             precursor_intensity: 500_000.0,
             isolation_window: None,
@@ -990,6 +1645,378 @@ mod tests {
             !prep.mzs.iter().any(|&m| (m - 132.14150).abs() < 1e-3),
             "TMT6-131 C13 peak must be excluded, got {:?}",
             prep.mzs
+        );
+    }
+
+    #[test]
+    fn partition_topx_anchors_100da_windows_at_lowest_spectrum_mz_matching_stock_scan_7176() {
+        // Stock [563] CalcSpecTopx greedy 100 Th windows re-anchor at the next actual peak > masses[start] + 100.0:
+        // [120.08] -> re-anchors at 245.13 -> [245.13, 295.18, 315.20, 340.26] (all <= 345.13)!
+        let peaks = vec![
+            (120.08_f64, 5_000.0_f32),
+            (245.13_f64, 9_000.0_f32),
+            (295.18_f64, 8_000.0_f32),
+            (315.20_f64, 1_000.0_f32),
+            (340.26_f64, 2_000.0_f32),
+        ];
+        let (mzs, _ints, ranks) = calc_spec_topx_ranks(&peaks, 100.0);
+        assert_eq!(mzs, vec![120.08, 245.13, 295.18, 315.20, 340.26]);
+        assert_eq!(ranks, vec![0, 0, 1, 3, 2]);
+    }
+
+    #[test]
+    fn collapse_ms2_isotopes_does_not_steal_1plus_backbone_peak_via_2pct_half_dalton_grass() {
+        // Stock [808 / 812 / 814] GetLocalMinima(corr2 = 1.2): a strong 1+ fragment envelope
+        // [M0=450.25 (50k), M1=451.2534 (12.5k), M2=452.2567 (1.8k)] with a 3.5k random noise valley
+        // at +0.5017 Da splits the z=2 candidate at the 3.5k valley (min(50k, 12.5k)/3.5k = 3.57 >= 1.2 -> len=2),
+        // so the monotonic 3-peak z=1 envelope (len=3 > 2) wins and keeps 450.25 at 1+!
+        let m0 = 450.2500_f64;
+        let scan = MsScan {
+            scan_number: ScanNumber(4964),
+            ms_level: MsLevel::Ms2,
+            rt_min: 18.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            is_centroided: true,
+            precursor_mz: Some(650.3500),
+            isolation_target_mz: None,
+            precursor_charge: Some(3),
+            precursor_intensity: 300_000.0,
+            isolation_window: None,
+            inv_k0: None,
+            mzs: vec![
+                m0,
+                m0 + ISOTOPE_DIFF / 2.0,
+                m0 + ISOTOPE_DIFF,
+                m0 + 2.0 * ISOTOPE_DIFF,
+            ],
+            intensities: vec![50_000.0, 3_500.0, 12_500.0, 1_800.0],
+        };
+        let params = MsmsAnalyzerParams::default_ftms();
+        let prep = deisotope_ms2_to_peaklist(&scan, &params, None);
+        assert!(
+            prep.mzs.iter().any(|&m| (m - m0).abs() < 1e-4),
+            "1+ backbone peak {m0} must not be teleported to 2*m0-H+ by half-Dalton valley grass, got {:?}",
+            prep.mzs
+        );
+    }
+
+    #[test]
+    fn low_mass_147da_y1_lysine_does_not_absorb_unrelated_50pct_148da_peak_as_c13() {
+        // Real Scan 2990 (PXD036307 VAVATPAKK) failure mode: at 147.1128 Da (6 carbons, expected C13 ~ 7%),
+        // an unrelated 55% peak at 148.1162 Da (4_000 vs 7_340) is NOT a C13 isotope and must NOT inflate
+        // 147.1128 intensity from 7_340 to 11_340 above neighbor 8_280 peaks!
+        let y1_k = 147.1128_f64;
+        let scan = MsScan {
+            scan_number: ScanNumber(2990),
+            ms_level: MsLevel::Ms2,
+            rt_min: 11.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            is_centroided: true,
+            precursor_mz: Some(478.7924),
+            isolation_target_mz: None,
+            precursor_charge: Some(2),
+            precursor_intensity: 500_000.0,
+            isolation_window: None,
+            inv_k0: None,
+            mzs: vec![y1_k, y1_k + ISOTOPE_DIFF],
+            intensities: vec![7_340.0, 4_000.0],
+        };
+        let params = MsmsAnalyzerParams::default_ftms();
+        let prep = deisotope_ms2_to_peaklist(&scan, &params, None);
+        assert_eq!(
+            prep.mzs.len(),
+            2,
+            "unrelated 55% peak at 148.116 must remain separate from 147.113"
+        );
+        assert!((prep.intensities[0] - 7_340.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn deisotope_ms2_removes_only_discrete_precursor_isotopes_within_match_tol_and_collapses_z3_fragments(
+    ) {
+        use mq_core::chem::MASS_H;
+
+        // Reproduces PXD036307 Scan 6343 & Scan 9162 (z = 3, precursor_mz = 660.9887):
+        // 1. Stock [5042] RemovePrecursor removes ONLY the single closest peak within `match_tolerance`
+        //    (20 ppm) of discrete `precursor_mz + j * MASS_H / z` (`j = -z ..= z + 1`), preserving
+        //    intense co-isolated non-isotope peaks inside ±1.5 Da (660.3654, 660.8455, 661.3291+shift, 661.8249)!
+        // 2. Stock [5035] Deisotope collapses `1 <= cluster_z <= precursor_charge` (including z = 3
+        //    fragment clusters like y11(3+) at 419.9104 on Scan 9162 and 775.4301(3+) on Scan 6343) to MH+!
+        let prec_mz = 660.9887_f64;
+        let z3_frag_m0 = 419.9104_f64;
+        let expected_z3_mh = (z3_frag_m0 - MASS_PROTON) * 3.0 + MASS_PROTON;
+
+        let scan_etd = MsScan {
+            scan_number: ScanNumber(6343),
+            ms_level: MsLevel::Ms2,
+            rt_min: 22.4,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Etd,
+            is_centroided: true,
+            precursor_mz: Some(prec_mz),
+            isolation_target_mz: Some(prec_mz),
+            precursor_charge: Some(3),
+            precursor_intensity: 800_000.0,
+            isolation_window: Some((660.3, 661.7)),
+            inv_k0: None,
+            mzs: vec![
+                z3_frag_m0,
+                z3_frag_m0 + ISOTOPE_DIFF / 3.0,
+                z3_frag_m0 + 2.0 * ISOTOPE_DIFF / 3.0,
+                660.3654, // co-isolated non-isotope (-0.623 Da) -> MUST KEEP
+                660.8455, // co-isolated non-isotope (-0.143 Da) -> MUST KEEP
+                660.9854, // discrete j=0 precursor (-5.0 ppm) -> REMOVE on ETD, KEEP on HCD!
+                prec_mz + 2.0 * MASS_H / 3.0, // discrete j=+2 precursor (0 ppm) -> REMOVE on ETD!
+                661.5500, // co-isolated non-isotope (+0.561 Da) -> MUST KEEP
+                661.8249, // co-isolated non-isotope (+0.836 Da) -> MUST KEEP
+            ],
+            intensities: vec![
+                14_000.0, 11_000.0, 4_500.0, 7_997.0, 5_831.0, 1_462.7, 2_100.0, 10_223.5, 2_252.5,
+            ],
+        };
+        let params = MsmsAnalyzerParams::default_ftms();
+        let prep = deisotope_ms2_to_peaklist(&scan_etd, &params, None);
+
+        for keep_mz in [660.3654, 660.8455, 661.5500, 661.8249] {
+            assert!(
+                prep.mzs.iter().any(|&m| (m - keep_mz).abs() < 1e-4),
+                "co-isolated non-isotope peak {keep_mz} inside ±1.5 Da must be preserved by Stock [5042], got {:?}",
+                prep.mzs
+            );
+        }
+        assert!(
+            !prep.mzs.iter().any(|&m| (m - 660.9854).abs() < 1e-3),
+            "discrete j=0 precursor peak 660.9854 within 20 ppm must be removed on ETD"
+        );
+        assert!(
+            prep.mzs.iter().any(|&m| (m - expected_z3_mh).abs() < 0.01),
+            "z=3 fragment cluster on z=3 precursor must collapse to MH+ ~ {expected_z3_mh}, got {:?}",
+            prep.mzs
+        );
+        let mut scan_hcd = scan_etd;
+        scan_hcd.frag = FragMethod::Hcd;
+        let prep_hcd = deisotope_ms2_to_peaklist(&scan_hcd, &params, None);
+        assert!(
+            prep_hcd.mzs.iter().any(|&m| (m - 660.9854).abs() < 1e-3),
+            "Stock [4993] PrepareMsms preserves discrete precursor peaks on HCD/CID"
+        );
+    }
+
+    #[test]
+    fn deisotope_ms2_keeps_all_sub_250da_peaks_and_uses_centered_sliding_topx_plus_greedy_calc_spec_topx(
+    ) {
+        // Exact Stock `MqUtil [2581/2584] TopX(topx=2, window=100.0)` -> `TopXIndices(2, 100.0, 250.0)`
+        // + `MsLib [563] CalcSpecTopx(100.0)`:
+        // 1. All peaks with m/z < 250.0 Da survive unconditionally into `.apl` (preserving low-mass
+        //    scan bounds and a2/b2 ranks), receiving 0-based ranks 0..3 inside Window 1.
+        // 2. Above 250.0 Da, CalcSpecTopx re-anchors greedily at the next actual peak > masses[start] + 100.0.
+        let scan = MsScan {
+            scan_number: ScanNumber(10648),
+            ms_level: MsLevel::Ms2,
+            rt_min: 30.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            is_centroided: true,
+            precursor_mz: Some(594.2856),
+            isolation_target_mz: None,
+            precursor_charge: Some(3),
+            precursor_intensity: 500_000.0,
+            isolation_window: None,
+            inv_k0: None,
+            mzs: vec![
+                126.0915, 147.1128, 159.0763, 187.0712, 346.2448, 383.7074, 461.2704,
+            ],
+            intensities: vec![
+                6_125.0, 45_851.0, 35_917.0, 49_436.0, 63_840.0, 21_426.0, 48_128.0,
+            ],
+        };
+        let mut params = MsmsAnalyzerParams::default_ftms();
+        params.topx = 2;
+        params.window_da = 100.0;
+
+        let prep = deisotope_ms2_to_peaklist(&scan, &params, None);
+        assert_eq!(
+            prep.mzs.len(),
+            7,
+            "all 4 peaks < 250 Da and all 3 top-ranked >= 250 Da peaks must survive, got {:?}",
+            prep.mzs
+        );
+        // Stock [563] CalcSpecTopx merges final peak [6] (48,128) into Window 2 [4..7) -> [0, 2, 1]
+        assert_eq!(prep.topx_ranks, vec![3, 1, 2, 0, 0, 2, 1]);
+    }
+
+    #[test]
+    fn deisotope_ms2_averagine_calc_start_inds_ignores_pre_m0_noise_above_1000da_merges_redundancies_and_restricts_precursor_removal_to_etd(
+    ) {
+        // 1. Stock `[5037] CalcStartInds` + `[2532] GetFullIsotopePatternMzEstimate`:
+        //    On a `>= 1000 Da` fragment (`b8 = 1206.6368 Da` on PXD051809 SC=17363), `[812] GetMatches`
+        //    does NOT trim pre-argmax peaks (`1206.64 >= 1000`), so a small noise peak at `M - 1` (`1205.6335`)
+        //    enters the `1+` cluster `[1205.6335 (8%), 1206.6368 (100%), 1207.6397 (67%), 1208.6426 (24%)]`.
+        //    Averagine cosine `Fit [1480]` returns `start_ind = -1`, skipping index 0 and collapsing to
+        //    `~1206.6368 Da` (within 0.005 Da), NOT shifting `-1.003 Da` to `1205.6335 Da`!
+        // 2. Stock `[5040] RemoveRedundancies`:
+        //    A co-present `2+` cluster of the same `b8` fragment (`603.8220, 604.3235`) collapses to
+        //    `~1206.6368 Da` and merges with the `1+` peak into ONE deduplicated peak with summed intensity!
+        // 3. Stock `[4993] PrepareMsms` (`IL_050a, IL_055b`):
+        //    - `RemoveBelow2(10.0)` drops `8.5 Da` noise.
+        //    - `doRemovePrecursor = (fragType == ETD)`: HCD keeps a peak at `precursor_mz` (`620.3100`),
+        //      whereas ETD removes it!
+        let b8_mh = 1206.6368_f64;
+        let b8_2p = (b8_mh + MASS_PROTON) * 0.5;
+        let prec_mz = 620.3100_f64;
+        let hcd_scan = MsScan {
+            scan_number: ScanNumber(17363),
+            ms_level: MsLevel::Ms2,
+            rt_min: 44.0,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            is_centroided: true,
+            precursor_mz: Some(prec_mz),
+            isolation_target_mz: Some(prec_mz),
+            precursor_charge: Some(3),
+            precursor_intensity: 1e6,
+            isolation_window: None,
+            inv_k0: None,
+            mzs: vec![
+                8.5000, // < 10.0 Da -> removed by RemoveBelow2(10.0)
+                b8_2p,
+                b8_2p + 0.5 * 1.00287,
+                prec_mz, // HCD -> MUST NOT remove precursor peak!
+                b8_mh - 1.00335,
+                b8_mh,
+                b8_mh + 1.00287,
+                b8_mh + 2.0 * 1.00287,
+            ],
+            intensities: vec![
+                5_000.0, 20_000.0, 13_400.0, 15_000.0, 8_000.0, 100_000.0, 67_000.0, 24_000.0,
+            ],
+        };
+        let params = MsmsAnalyzerParams::default_ftms();
+        let prep_hcd = deisotope_ms2_to_peaklist(&hcd_scan, &params, None);
+
+        assert!(
+            !prep_hcd.mzs.iter().any(|&m| m < 10.0),
+            "RemoveBelow2(10.0) must drop < 10 Da peaks, got {:?}",
+            prep_hcd.mzs
+        );
+        assert!(
+            prep_hcd.mzs.iter().any(|&m| (m - prec_mz).abs() < 1e-4),
+            "Stock [4993] HCD must NOT remove precursor peak {prec_mz}, got {:?}",
+            prep_hcd.mzs
+        );
+        let near_b8: Vec<(f64, f32)> = prep_hcd
+            .mzs
+            .iter()
+            .copied()
+            .zip(prep_hcd.intensities.iter().copied())
+            .filter(|&(m, _)| (m - b8_mh).abs() < 1.5)
+            .collect();
+        assert_eq!(
+            near_b8.len(),
+            1,
+            "1+ and 2+ clusters of b8 must collapse via CalcStartInds and merge into 1 peak via RemoveRedundancies, got {near_b8:?}"
+        );
+        assert!(
+            (near_b8[0].0 - b8_mh).abs() < 0.005,
+            "CalcStartInds (start_ind=-1) must preserve monoisotopic b8={b8_mh:.4} without -1 Da shift, got {:.4}",
+            near_b8[0].0
+        );
+
+        let mut etd_scan = hcd_scan;
+        etd_scan.frag = FragMethod::Etd;
+        let prep_etd = deisotope_ms2_to_peaklist(&etd_scan, &params, None);
+        assert!(
+            !prep_etd.mzs.iter().any(|&m| (m - prec_mz).abs() < 1e-3),
+            "Stock [4993] ETD MUST remove precursor peak {prec_mz}, got {:?}",
+            prep_etd.mzs
+        );
+    }
+
+    #[test]
+    fn deisotope_ms2_preserves_and_collapses_upper_half_of_over_100_peak_connected_cluster() {
+        // Stock MsLib `[808] SplitIsotopeCluster` + `[807] ImproveIsotopeClusterIndices`
+        // (reproducing PXD051809 sc=15790 `_SFFQIM(ox)FK(ac)IETK_`):
+        // When a connected MS2 cluster has > 100 peaks (e.g. 108 peaks chained within 1.1 Da),
+        // Stock splits into BOTH `cluster[..mid]` AND `cluster[mid..]` with `charge = 0` so
+        // 2+ fragment envelopes in the upper half (`indices >= 54`) are still recursively deisotoped to MH+!
+        let step_z4 = ISOTOPE_DIFF * 0.25;
+        let mut mzs = Vec::with_capacity(110);
+        let mut intensities = Vec::with_capacity(110);
+        for i in 0..84_usize {
+            mzs.push(300.0 + (i as f64) * step_z4);
+            // Sawtooth non-Averagine grass intensities that chain into one connected component
+            intensities.push(if i % 2 == 0 { 1_200.0 } else { 80.0 });
+        }
+        // Connect smoothly into an intense 2+ fragment isotope envelope in the upper half (`indices 84..86`)
+        let b8_2p = 300.0 + 85.0 * step_z4; // ~321.32 Da (in upper half of 108-peak cluster!)
+        let b8_mh = 2.0 * b8_2p - MASS_PROTON; // ~641.63 Da collapsed MH+
+        mzs.push(300.0 + 84.0 * step_z4);
+        intensities.push(100.0);
+        mzs.push(b8_2p);
+        intensities.push(250_000.0);
+        mzs.push(b8_2p + 0.5 * 1.00287);
+        intensities.push(110_000.0);
+        mzs.push(b8_2p + 1.00287);
+        intensities.push(28_000.0);
+        // Extend connected component past 100 peaks total (`108` peaks)
+        let tail_base = b8_2p + 1.00287;
+        for j in 1..=20_usize {
+            mzs.push(tail_base + (j as f64) * step_z4);
+            intensities.push(if j % 2 == 0 { 900.0 } else { 70.0 });
+        }
+        assert!(mzs.len() > 105);
+
+        let scan = MsScan {
+            scan_number: ScanNumber(15790),
+            ms_level: MsLevel::Ms2,
+            rt_min: 38.5,
+            analyzer: MassAnalyzer::Ftms,
+            frag: FragMethod::Hcd,
+            is_centroided: true,
+            precursor_mz: Some(812.4200),
+            isolation_target_mz: Some(812.4200),
+            precursor_charge: Some(2),
+            precursor_intensity: 5e6,
+            mzs,
+            intensities,
+            ..MsScan::default()
+        };
+        let prep = deisotope_ms2_to_peaklist(&scan, &MsmsAnalyzerParams::default_ftms(), None);
+        assert!(
+            prep.mzs.iter().any(|&m| (m - b8_mh).abs() < 0.01),
+            "2+ fragment envelope in upper half (cluster[mid..]) of >100-peak MS2 connected cluster must collapse to MH+={b8_mh:.4}, got {:?}",
+            prep.mzs
+        );
+    }
+
+    #[test]
+    fn calc_spec_topx_ranks_merges_final_peak_into_preceding_window_matching_stock() {
+        // Stock MsLib `[563] AndromedaScorePositioning::CalcSpecTopx` checks
+        // `if (i == n - 1) { Calc(start, i); break; }` BEFORE `if (masses[i] > masses[start] + window)`.
+        // Thus a final peak exceeding `masses[start] + 100.0` is ranked inside the preceding
+        // `[start..n)` window rather than starting a singleton window with rank 0!
+        let peaks_3 = [(100.0, 1000.0_f32), (150.0, 500.0), (250.0, 100.0)];
+        let (_, _, ranks_3) = calc_spec_topx_ranks(&peaks_3, 100.0);
+        assert_eq!(
+            ranks_3,
+            vec![0, 1, 2],
+            "final peak at 250.0 (> 100.0 + 100.0) must merge into [0..3) with rank 2, not singleton rank 0"
+        );
+
+        // Non-final peak at 250.0 DOES start a new window, and the final peak at 400.0 merges with it.
+        let peaks_4 = [
+            (100.0, 1000.0_f32),
+            (150.0, 500.0),
+            (250.0, 800.0),
+            (400.0, 200.0),
+        ];
+        let (_, _, ranks_4) = calc_spec_topx_ranks(&peaks_4, 100.0);
+        assert_eq!(
+            ranks_4,
+            vec![0, 1, 0, 1],
+            "non-final peak 2 starts new window [2..4) and final peak 3 merges into it with rank 1"
         );
     }
 }

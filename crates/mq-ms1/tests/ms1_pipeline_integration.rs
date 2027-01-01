@@ -1,4 +1,4 @@
-use mq_core::chem::{mz_to_neutral_mass, neutral_mass_to_mz, ISOTOPE_DIFF, MASS_PROTON};
+use mq_core::chem::{mz_to_neutral_mass, neutral_mass_to_mz, ISOTOPE_DIFF};
 use mq_core::{MsmsAnalyzerParams, ScanNumber, Tolerance};
 use mq_io::{FragMethod, MassAnalyzer, MsLevel, MsScan, RawRun};
 use mq_ms1::{deisotope_ms2_to_peaklist, detect_ms1_features_3d, CalPoint, MassRecalibrator};
@@ -10,8 +10,9 @@ fn end_to_end_ms1_3d_refinement_second_peptide_recalibration_and_ms2_deisotoping
         |mz: f64, rt: f64| -> f64 { 6.8 + 1.9 * (rt / 12.0).sin() + 1.2 * ((mz - 600.0) / 400.0) };
 
     // True neutral masses of Primary Peptide P1 (z=3) and Co-Isolated Second Peptide P2 (z=2)
+    // Both have realistic tryptic peptide mass defects passing Stock `IsSuitableMass` (`|deficit| < 0.25`).
     let p1_true_neutral = 1798.8912_f64; // true z=3 m/z ≈ 600.6377
-    let p2_true_neutral = 1199.9854_f64; // true z=2 m/z ≈ 600.99998 (+0.36 Th inside ±0.7 Th!)
+    let p2_true_neutral = 1198.6254_f64; // true z=2 m/z ≈ 600.3200 (-0.32 Th inside ±0.7 Th!)
     let p1_true_mz = neutral_mass_to_mz(p1_true_neutral, 3);
     let p2_true_mz = neutral_mass_to_mz(p2_true_neutral, 2);
 
@@ -55,10 +56,9 @@ fn end_to_end_ms1_3d_refinement_second_peptide_recalibration_and_ms2_deisotoping
     let p1_obs_at_ms2 = p1_true_mz * (1.0 + drift_ppm(p1_true_mz, ms2_rt) * 1e-6);
     let trigger_mz = p1_obs_at_ms2 * (1.0 + 4.0 * 1e-6);
 
-    // Fragment ions: TMT reporters (126..131), P1 fragment (245.13, z=1) + P1 fragment (410.22, z=2 -> MH+ ~819.43),
+    // Fragment ions: TMT reporters (126..131), P1 fragment (265.13, z=1, >= 250 Da) + P1 fragment (410.22, z=2 -> MH+ ~819.43),
     // and P2 fragment (332.18, z=1)
     let z2_frag_mz = 410.2200_f64;
-    let z2_frag_mh = (z2_frag_mz - MASS_PROTON) * 2.0 + MASS_PROTON;
     let ms2_scan = MsScan {
         scan_number: ScanNumber(scan_id),
         ms_level: MsLevel::Ms2,
@@ -67,6 +67,7 @@ fn end_to_end_ms1_3d_refinement_second_peptide_recalibration_and_ms2_deisotoping
         frag: FragMethod::Hcd,
         is_centroided: true,
         precursor_mz: Some(trigger_mz),
+        isolation_target_mz: None,
         precursor_charge: Some(3),
         precursor_intensity: 50_000.0,
         isolation_window: Some((trigger_mz - 0.7, trigger_mz + 0.7)),
@@ -74,8 +75,8 @@ fn end_to_end_ms1_3d_refinement_second_peptide_recalibration_and_ms2_deisotoping
         mzs: vec![
             126.127726,
             127.124761,
-            245.1300,
-            245.1300 + ISOTOPE_DIFF,
+            265.1300,
+            265.1300 + ISOTOPE_DIFF,
             332.1800,
             z2_frag_mz,
             z2_frag_mz + ISOTOPE_DIFF / 2.0,
@@ -90,6 +91,7 @@ fn end_to_end_ms1_3d_refinement_second_peptide_recalibration_and_ms2_deisotoping
     let run = RawRun {
         name: "chimeric_tmt_run".to_string(),
         scans,
+        ms1_peak_bounds: Vec::new(),
     };
 
     // Stage A: 3D MS1 feature detection + precursor refinement + Second-Peptide discovery
@@ -130,18 +132,23 @@ fn end_to_end_ms1_3d_refinement_second_peptide_recalibration_and_ms2_deisotoping
         "expected recalibrated P1 & P2 within 0.35 ppm, got p1={p1_ppm_err:.4} ppm, p2={p2_ppm_err:.4} ppm"
     );
 
-    // Stage C: Prepare TMT MS2 peaklist and subtract P1 matched peaks for Second-Peptide search!
+    // Stage C: Prepare TMT MS2 peaklist (`RemovePrecursor` runs on ETD `[4993, 5030]`) and subtract P1 matched peaks for Second-Peptide search!
+    let mut etd_ms2_scan = ms2_scan.clone();
+    etd_ms2_scan.frag = FragMethod::Etd;
     let params = MsmsAnalyzerParams::default_ftms();
-    let prep_p1 = deisotope_ms2_to_peaklist(&ms2_scan, &params, Some(136.0)).with_precursor(
+    let prep_p1 = deisotope_ms2_to_peaklist(&etd_ms2_scan, &params, Some(136.0)).with_precursor(
         p1_recal_mz,
         p1_z,
         ms2_scan.precursor_intensity,
     );
-    assert_eq!(prep_p1.mzs.len(), 3); // 245.13, 332.18, and shifted z2_frag_mh (~819.43)
+    let z2_frag_mh_plus =
+        (z2_frag_mz - mq_core::chem::MASS_PROTON) * 2.0 + mq_core::chem::MASS_PROTON;
+    assert_eq!(prep_p1.mzs.len(), 3); // 265.13, 332.18, and MH+-shifted z2_frag_mz (819.4327)
+    assert!((prep_p1.mzs[2] - z2_frag_mh_plus).abs() < 2e-4);
 
     let prep_p2 = prep_p1
         .without_matched_peaks(
-            &[245.1300, z2_frag_mh],
+            &[265.1300, z2_frag_mh_plus],
             Tolerance::ppm(20.0),
             params.topx,
             params.window_da,

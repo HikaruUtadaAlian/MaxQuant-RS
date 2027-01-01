@@ -534,6 +534,7 @@ mod tests {
                 mass_error_ppm: 0.1,
                 peptide_len: 8,
                 missed_cleavages: 0,
+                n_mods: 0,
                 pep: 1e-5,
                 q_value: 0.0,
                 localizations: Vec::new(),
@@ -562,6 +563,7 @@ mod tests {
                 intensity_apex: 1.2e6,
                 n_isotopes: 3,
             }],
+            ..Ms1FeatureMap::default()
         };
         let fmaps = vec![fmap0, fmap1];
         let psm_ints = assign_psm_ms1_intensities(&psms, &fmaps, 7.0, 0.3);

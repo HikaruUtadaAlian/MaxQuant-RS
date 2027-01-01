@@ -254,6 +254,7 @@ pub fn read_bruker_tdf_dir(d_dir: &Path) -> Result<RawRun, IoError> {
                     frag: FragMethod::Unknown,
                     is_centroided: true,
                     precursor_mz: None,
+                    isolation_target_mz: None,
                     precursor_charge: None,
                     precursor_intensity: 0.0,
                     isolation_window: None,
@@ -300,6 +301,7 @@ pub fn read_bruker_tdf_dir(d_dir: &Path) -> Result<RawRun, IoError> {
                             frag: FragMethod::Cid,
                             is_centroided: true,
                             precursor_mz,
+                            isolation_target_mz: None,
                             precursor_charge,
                             precursor_intensity,
                             isolation_window: sub.isolation_window,
@@ -322,6 +324,7 @@ pub fn read_bruker_tdf_dir(d_dir: &Path) -> Result<RawRun, IoError> {
                     frag: FragMethod::Cid,
                     is_centroided: true,
                     precursor_mz: None,
+                    isolation_target_mz: None,
                     precursor_charge: None,
                     precursor_intensity: 0.0,
                     isolation_window: None,
@@ -344,6 +347,7 @@ pub fn read_bruker_tdf_dir(d_dir: &Path) -> Result<RawRun, IoError> {
     Ok(RawRun {
         name: run_name,
         scans: scans_out,
+        ms1_peak_bounds: Vec::new(),
     })
 }
 

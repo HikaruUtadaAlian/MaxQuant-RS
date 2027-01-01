@@ -11,7 +11,10 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
 use crate::error::IoError;
-use crate::spectrum::{centroid_profile_peaks, FragMethod, MassAnalyzer, MsLevel, MsScan, RawRun};
+use crate::spectrum::{
+    centroid_profile_peaks, detect_peaks_simple_mq, FragMethod, MassAnalyzer, MsLevel, MsScan,
+    RawRun,
+};
 
 #[derive(Clone, Debug)]
 struct CvParamRecord {
@@ -49,6 +52,8 @@ struct BinaryArrayBuilder {
     compression: BinaryCompression,
     kind: BinaryArrayKind,
 }
+
+type ScanWithBounds = (MsScan, (Vec<f64>, Vec<f64>));
 
 struct SpectrumBuilder {
     scan_number: ScanNumber,
@@ -97,7 +102,7 @@ impl SpectrumBuilder {
         }
     }
 
-    fn finish(self) -> Result<MsScan, IoError> {
+    fn finish(self) -> Result<ScanWithBounds, IoError> {
         let raw_mzs = self.raw_mzs.unwrap_or_default();
         let raw_intensities = self.raw_intensities.unwrap_or_default();
         if raw_mzs.len() != raw_intensities.len() {
@@ -109,10 +114,17 @@ impl SpectrumBuilder {
             )));
         }
 
-        let (mzs, intensities) = if self.is_profile {
-            centroid_profile_peaks(&raw_mzs, &raw_intensities)
+        let (mzs, intensities, peak_bounds) = if self.is_profile {
+            if self.ms_level == MsLevel::Ms1 {
+                let det = detect_peaks_simple_mq(&raw_mzs, &raw_intensities, 0.0);
+                (det.mzs, det.intensities, (det.mz_mins, det.mz_maxs))
+            } else {
+                let (cm, ci) = centroid_profile_peaks(&raw_mzs, &raw_intensities);
+                (cm, ci, (Vec::new(), Vec::new()))
+            }
         } else {
-            filter_and_sort_centroids(raw_mzs, raw_intensities)
+            let (cm, ci) = filter_and_sort_centroids(raw_mzs, raw_intensities);
+            (cm, ci, (Vec::new(), Vec::new()))
         };
 
         let analyzer = if self.analyzer != MassAnalyzer::Unknown {
@@ -143,21 +155,25 @@ impl SpectrumBuilder {
                 None
             };
 
-        Ok(MsScan {
-            scan_number: self.scan_number,
-            ms_level: self.ms_level,
-            rt_min: self.rt_min,
-            analyzer,
-            frag,
-            is_centroided: true,
-            precursor_mz: self.precursor_mz,
-            precursor_charge: self.precursor_charge,
-            precursor_intensity: self.precursor_intensity,
-            isolation_window,
-            inv_k0: self.inv_k0,
-            mzs,
-            intensities,
-        })
+        Ok((
+            MsScan {
+                scan_number: self.scan_number,
+                ms_level: self.ms_level,
+                rt_min: self.rt_min,
+                analyzer,
+                frag,
+                is_centroided: true,
+                precursor_mz: self.precursor_mz,
+                isolation_target_mz: self.iso_target,
+                precursor_charge: self.precursor_charge,
+                precursor_intensity: self.precursor_intensity,
+                isolation_window,
+                inv_k0: self.inv_k0,
+                mzs,
+                intensities,
+            },
+            peak_bounds,
+        ))
     }
 }
 
@@ -219,7 +235,10 @@ pub fn read_mzml_reader<R: BufRead>(name: &str, reader: R) -> Result<RawRun, IoE
     let mut in_binary = false;
 
     let mut scans = Vec::new();
+    let mut ms1_peak_bounds: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+    let mut has_any_bounds = false;
     let mut seen_mzml_root = false;
+    let mut seen_mzml_end = false;
 
     loop {
         event_buf.clear();
@@ -339,6 +358,10 @@ pub fn read_mzml_reader<R: BufRead>(name: &str, reader: R) -> Result<RawRun, IoE
                 let qname = e.name();
                 let tag = local_tag_name(qname.as_ref());
                 match tag {
+                    b"mzML" | b"indexedmzML" => {
+                        seen_mzml_root = true;
+                        seen_mzml_end = true;
+                    }
                     b"cvParam" => {
                         let cv = parse_cv_param(e)?;
                         dispatch_cv_param(
@@ -452,8 +475,16 @@ pub fn read_mzml_reader<R: BufRead>(name: &str, reader: R) -> Result<RawRun, IoE
                     }
                     b"spectrum" => {
                         if let Some(builder) = current_spec.take() {
-                            scans.push(builder.finish()?);
+                            let (scan, bounds) = builder.finish()?;
+                            if !bounds.0.is_empty() {
+                                has_any_bounds = true;
+                            }
+                            scans.push(scan);
+                            ms1_peak_bounds.push(bounds);
                         }
+                    }
+                    b"mzML" | b"indexedmzML" => {
+                        seen_mzml_end = true;
                     }
                     _ => {}
                 }
@@ -467,10 +498,20 @@ pub fn read_mzml_reader<R: BufRead>(name: &str, reader: R) -> Result<RawRun, IoE
             "missing <mzML> or <indexedmzML> root element".to_string(),
         ));
     }
+    if !seen_mzml_end {
+        return Err(IoError::InvalidMzMl(
+            "truncated mzML stream: missing closing </mzML> or </indexedmzML> element".to_string(),
+        ));
+    }
 
     Ok(RawRun {
         name: name.to_string(),
         scans,
+        ms1_peak_bounds: if has_any_bounds {
+            ms1_peak_bounds
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -1227,6 +1268,7 @@ mod tests {
         assert_eq!(s2.frag, FragMethod::Hcd);
         assert!(s2.is_centroided);
         assert_eq!(s2.precursor_mz, Some(580.60213));
+        assert_eq!(s2.isolation_target_mz, Some(580.6));
         assert_eq!(s2.precursor_charge, Some(3));
         assert!((s2.precursor_intensity - 987654.5).abs() < 1e-6);
         let (iso_lo, iso_hi) = s2.isolation_window.expect("isolation window");
@@ -1346,5 +1388,52 @@ mod tests {
             read_mzml_reader("bad", Cursor::new(xml_mismatch.as_bytes())),
             Err(IoError::InvalidMzMl(_))
         ));
+    }
+
+    #[test]
+    fn read_mzml_reader_rejects_truncated_unclosed_mzml() {
+        let truncated_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">
+  <run id="r">
+    <spectrumList count="2">
+      <spectrum index="0" id="scan=1" defaultArrayLength="0">
+        <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/>
+        <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum" value=""/>
+      </spectrum>"#;
+        let res = read_mzml_reader("truncated_run", Cursor::new(truncated_xml.as_bytes()));
+        assert!(
+            matches!(res, Err(IoError::InvalidMzMl(_))),
+            "truncated mzML without closing </mzML> must be rejected as InvalidMzMl, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn mzml_reader_uses_stock_detect_peaks_simple_and_preserves_ms1_peak_bounds() {
+        let xml = build_comprehensive_mzml();
+        let run = read_mzml_reader("profile_ms1_bounds", Cursor::new(xml.as_bytes()))
+            .expect("valid mzML should parse");
+
+        let s1 = &run.scans[0];
+        assert_eq!(s1.mzs.len(), 1);
+        // Stock 5-pt log-quadratic fit on exact Gaussian recovers mu = 500.2536 to < 1e-6 Da
+        assert!(
+            (s1.mzs[0] - 500.2536).abs() < 1e-6,
+            "expected Stock log-quadratic centroid ~500.2536, got {}",
+            s1.mzs[0]
+        );
+        // Stock sums trimmed interior profile points (>> single 50k apex)
+        assert!(
+            s1.intensities[0] > 100_000.0,
+            "expected Stock summed profile intensity > 100000, got {}",
+            s1.intensities[0]
+        );
+        // Real profile base bounds preserved on RawRun for Scan 0 (profile MS1), empty on Scan 1 (centroid MS2)
+        let (mins, maxs) = run
+            .scan_peak_bounds(0)
+            .expect("profile MS1 scan must preserve Stock [mz_min, mz_max] peak bounds");
+        assert_eq!(mins.len(), 1);
+        assert_eq!(maxs.len(), 1);
+        assert!(mins[0] < s1.mzs[0] && maxs[0] > s1.mzs[0]);
+        assert!(run.scan_peak_bounds(1).is_none());
     }
 }

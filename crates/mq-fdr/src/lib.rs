@@ -11,7 +11,13 @@ pub mod protein_groups;
 pub mod sites;
 
 pub use error::FdrError;
-pub use fdr::{filter_psms_by_fdr, ValidatedPsm};
-pub use pep::{compute_pep_and_qvalues, psm_discriminant_score, PsmCandidate};
-pub use protein_groups::{assemble_razor_protein_groups, ProteinGroupRecord};
+pub use fdr::{filter_psms_by_fdr, filter_psms_by_fdr_by_precursor_type, ValidatedPsm};
+pub use pep::{
+    compute_pep_and_qvalues, compute_pep_and_qvalues_stratified, psm_discriminant_score,
+    PsmCandidate,
+};
+pub use protein_groups::{
+    assemble_razor_protein_groups, assemble_razor_protein_groups_with_site_rescue,
+    filter_psms_by_protein_groups, ProteinGroupRecord,
+};
 pub use sites::{build_modification_site_table, ModificationSiteRow};

@@ -171,6 +171,16 @@ pub struct ParameterGroup {
     pub var_mods_first_search: Vec<String>,
     pub first_search_tol_ppm: f64,
     pub main_search_tol_ppm: f64,
+    pub centroid_match_tol_ppm: f64,
+    pub centroid_half_width_ppm: f64,
+    pub isotope_match_tol_ppm: f64,
+    pub isotope_time_correlation: f64,
+    pub theor_isotope_correlation: f64,
+    pub min_peak_len: usize,
+    pub valley_factor: f64,
+    pub isotope_valley_factor: f64,
+    pub advanced_peak_splitting: bool,
+    pub intensity_determination: u8,
     pub lcms_run_type: LcmsRunType,
     pub multiplicity: usize,
     pub silac_labels: Vec<Vec<String>>,
@@ -190,6 +200,16 @@ impl Default for ParameterGroup {
             var_mods_first_search: Vec::new(),
             first_search_tol_ppm: 20.0,
             main_search_tol_ppm: 4.5,
+            centroid_match_tol_ppm: 8.0,
+            centroid_half_width_ppm: 35.0,
+            isotope_match_tol_ppm: 2.0,
+            isotope_time_correlation: 0.6,
+            theor_isotope_correlation: 0.6,
+            min_peak_len: 2,
+            valley_factor: 1.4,
+            isotope_valley_factor: 1.2,
+            advanced_peak_splitting: false,
+            intensity_determination: 0,
             lcms_run_type: LcmsRunType::Standard,
             multiplicity: 1,
             silac_labels: Vec::new(),
@@ -666,6 +686,62 @@ impl MqPar {
                             if let Ok(t) = val.parse() {
                                 pg.main_search_tol_ppm = t;
                             }
+                        } else if tag == "centroidMatchTol" {
+                            if let Ok(t) = val.parse::<f64>() {
+                                if t.is_finite() && t > 0.0 {
+                                    pg.centroid_match_tol_ppm = t;
+                                }
+                            }
+                        } else if tag == "centroidHalfWidth" {
+                            if let Ok(t) = val.parse::<f64>() {
+                                if t.is_finite() && t > 0.0 {
+                                    pg.centroid_half_width_ppm = t;
+                                }
+                            }
+                        } else if tag == "isotopeMatchTol" {
+                            if let Ok(t) = val.parse::<f64>() {
+                                if t.is_finite() && t > 0.0 {
+                                    pg.isotope_match_tol_ppm = t;
+                                }
+                            }
+                        } else if tag == "isotopeTimeCorrelation" {
+                            if let Ok(c) = val.parse::<f64>() {
+                                if c.is_finite() {
+                                    pg.isotope_time_correlation = c.clamp(0.0, 1.0);
+                                }
+                            }
+                        } else if tag == "theorIsotopeCorrelation" {
+                            if let Ok(c) = val.parse::<f64>() {
+                                if c.is_finite() {
+                                    pg.theor_isotope_correlation = c.clamp(0.0, 1.0);
+                                }
+                            }
+                        } else if tag == "minPeakLen" {
+                            if let Ok(n) = val.parse::<usize>() {
+                                pg.min_peak_len = n.max(1);
+                            }
+                        } else if tag == "valleyFactor" {
+                            if let Ok(v) = val.parse::<f64>() {
+                                if v.is_finite() && v > 1.0 {
+                                    pg.valley_factor = v;
+                                }
+                            }
+                        } else if tag == "isotopeValleyFactor" {
+                            if let Ok(v) = val.parse::<f64>() {
+                                if v.is_finite() && v > 1.0 {
+                                    pg.isotope_valley_factor = v;
+                                }
+                            }
+                        } else if tag == "advancedPeakSplitting" {
+                            if let Some(b) = parse_bool(val) {
+                                pg.advanced_peak_splitting = b;
+                            }
+                        } else if tag == "intensityDetermination" {
+                            if let Ok(mode) = val.parse::<u8>() {
+                                if mode <= 3 {
+                                    pg.intensity_determination = mode;
+                                }
+                            }
                         } else if tag == "lcmsRunType" {
                             pg.lcms_run_type = LcmsRunType::from_mq_str(val);
                         } else if tag == "multiplicity" {
@@ -1124,6 +1200,113 @@ mod tests {
         assert_eq!(
             mq.parameter_groups[1].lcms_run_type,
             LcmsRunType::ReporterIonMs3
+        );
+    }
+
+    #[test]
+    fn parses_ms1_3d_feature_detection_parameters_and_uses_stock_8ppm_centroid_default() {
+        let default_pg = ParameterGroup::default();
+        assert_eq!(
+            default_pg.centroid_match_tol_ppm, 8.0,
+            "Stock MaxQuant ParameterGroup default centroidMatchTol is 8.0 ppm"
+        );
+        assert_eq!(default_pg.isotope_match_tol_ppm, 2.0);
+        assert_eq!(default_pg.isotope_time_correlation, 0.6);
+        assert_eq!(default_pg.theor_isotope_correlation, 0.6);
+        assert_eq!(default_pg.min_peak_len, 2);
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<MaxQuantParams>
+   <parameterGroups>
+      <parameterGroup>
+         <centroidMatchTol>9.5</centroidMatchTol>
+         <isotopeMatchTol>2.5</isotopeMatchTol>
+         <isotopeTimeCorrelation>0.65</isotopeTimeCorrelation>
+         <theorIsotopeCorrelation>0.7</theorIsotopeCorrelation>
+         <minPeakLen>3</minPeakLen>
+      </parameterGroup>
+   </parameterGroups>
+</MaxQuantParams>"#;
+        let mq = MqPar::from_xml_str(xml).unwrap();
+        let pg = &mq.parameter_groups[0];
+        assert!((pg.centroid_match_tol_ppm - 9.5).abs() < 1e-12);
+        assert!((pg.isotope_match_tol_ppm - 2.5).abs() < 1e-12);
+        assert!((pg.isotope_time_correlation - 0.65).abs() < 1e-12);
+        assert!((pg.theor_isotope_correlation - 0.7).abs() < 1e-12);
+        assert_eq!(pg.min_peak_len, 3);
+    }
+
+    #[test]
+    fn parses_stock_valley_factor_isotope_valley_factor_and_advanced_peak_splitting() {
+        let default_pg = ParameterGroup::default();
+        assert!((default_pg.valley_factor - 1.4).abs() < 1e-12);
+        assert!(
+            (default_pg.isotope_valley_factor - 1.2).abs() < 1e-12,
+            "Stock MaxQuant default isotopeValleyFactor is 1.2"
+        );
+        assert!(
+            !default_pg.advanced_peak_splitting,
+            "Stock MaxQuant default advancedPeakSplitting is False"
+        );
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<MaxQuantParams>
+   <parameterGroups>
+      <parameterGroup>
+         <valleyFactor>1.5</valleyFactor>
+         <isotopeValleyFactor>1.25</isotopeValleyFactor>
+         <advancedPeakSplitting>True</advancedPeakSplitting>
+      </parameterGroup>
+   </parameterGroups>
+</MaxQuantParams>"#;
+        let mq = MqPar::from_xml_str(xml).unwrap();
+        let pg = &mq.parameter_groups[0];
+        assert!((pg.valley_factor - 1.5).abs() < 1e-12);
+        assert!((pg.isotope_valley_factor - 1.25).abs() < 1e-12);
+        assert!(pg.advanced_peak_splitting);
+    }
+
+    #[test]
+    fn parses_stock_intensity_determination_and_defaults_to_zero_max_apex() {
+        let default_pg = ParameterGroup::default();
+        assert_eq!(
+            default_pg.intensity_determination, 0,
+            "Stock MaxQuant ParameterGroup default intensityDetermination is 0 (Max / apex)"
+        );
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<MaxQuantParams>
+   <parameterGroups>
+      <parameterGroup>
+         <intensityDetermination>2</intensityDetermination>
+      </parameterGroup>
+   </parameterGroups>
+</MaxQuantParams>"#;
+        let mq = MqPar::from_xml_str(xml).unwrap();
+        assert_eq!(mq.parameter_groups[0].intensity_determination, 2);
+    }
+
+    #[test]
+    fn parses_stock_centroid_half_width_and_defaults_to_35_ppm() {
+        let default_pg = ParameterGroup::default();
+        assert!(
+            (default_pg.centroid_half_width_ppm - 35.0).abs() < 1e-12,
+            "Stock MaxQuant ParameterGroup default centroidHalfWidth is 35.0 ppm"
+        );
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<MaxQuantParams>
+   <parameterGroups>
+      <parameterGroup>
+         <centroidHalfWidth>42.5</centroidHalfWidth>
+      </parameterGroup>
+   </parameterGroups>
+</MaxQuantParams>"#;
+        let mq = MqPar::from_xml_str(xml).unwrap();
+        assert!(
+            (mq.parameter_groups[0].centroid_half_width_ppm - 42.5).abs() < 1e-12,
+            "Expected parsed centroidHalfWidth=42.5, got {}",
+            mq.parameter_groups[0].centroid_half_width_ppm
         );
     }
 }

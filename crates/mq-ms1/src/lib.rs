@@ -7,6 +7,7 @@
 pub mod deisotope;
 pub mod error;
 pub mod features3d;
+mod hill_first;
 pub mod recal;
 
 pub use deisotope::{
@@ -16,7 +17,9 @@ pub use deisotope::{
 };
 pub use error::Ms1Error;
 pub use features3d::{
-    detect_ms1_features_3d, try_detect_ms1_features_3d, Ms1Feature, Ms1FeatureMap,
-    PrecursorCandidate,
+    detect_ms1_features_3d, detect_ms1_features_3d_with_centroid_half_width,
+    detect_ms1_features_3d_with_full_params, detect_ms1_features_3d_with_intensity_mode,
+    detect_ms1_features_3d_with_params, try_detect_ms1_features_3d, AutocorrFitfuncPpm, Ms1Feature,
+    Ms1FeatureMap, MsmsPeakMatch, Peak3d, PrecursorCandidate, PrecursorCandidateWithId,
 };
 pub use recal::{adaptive_calibrated_ppm_cutoff, CalPoint, MassRecalibrator};

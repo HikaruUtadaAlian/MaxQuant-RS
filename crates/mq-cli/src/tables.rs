@@ -203,7 +203,7 @@ pub fn write_modification_sites_table(
     let n_ch = ctx.isobaric_channels.len();
     write!(
         w,
-        "Proteins\tPositions within proteins\tLeading proteins\tProtein\tProtein names\tGene names\tFasta headers\tLocalization prob\tScore diff\tPEP\tScore\tDelta score\tScore for localization\tMass error [ppm]\tAmino acid\tSequence window\tModification window\tPeptide window coverage\t{} Probabilities\tCharge\tIntensity\tIntensity___1\tIntensity___2\tIntensity___3",
+        "Proteins\tPositions within proteins\tLeading proteins\tProtein\tPosition\tProtein names\tGene names\tFasta headers\tLocalization prob\tScore diff\tPEP\tScore\tDelta score\tScore for localization\tMass error [ppm]\tAmino acid\tSequence window\tModification window\tPeptide window coverage\t{} Probabilities\tCharge\tIntensity\tIntensity___1\tIntensity___2\tIntensity___3",
         mod_def.title
     )?;
     for exp in ctx.experiments {
@@ -328,7 +328,8 @@ pub fn write_modification_sites_table(
 
         write!(
             w,
-            "{prots_str}\t{pos_str}\t{lead_acc}\t{lead_acc}\t{prot_name}\t{genes_str}\t{headers_str}\t{:.6}\t{:.4}\t{:.6e}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{windows_str}\t{first_win}\t{first_win}\t{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{:.0}",
+            "{prots_str}\t{pos_str}\t{lead_acc}\t{lead_acc}\t{}\t{prot_name}\t{genes_str}\t{headers_str}\t{:.6}\t{:.4}\t{:.6e}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{windows_str}\t{first_win}\t{first_win}\t{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{:.0}",
+            row.leading_position_1based,
             row.localization_prob,
             row.score_diff,
             row.pep,
